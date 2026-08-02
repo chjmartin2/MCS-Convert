@@ -13,7 +13,8 @@ Two ways to run it:
     RCPLAY SONG.RCT [flags]    classic CLI: play one file and exit.
                                /T /1 /4  target (Tandy / 1-voice / 4-voice)
                                /F /X     engine (foreground / ISR, 4-voice)
-                               /V5 /V6 /V8  display (text5 monitor / VU / VGA)
+                               /V5 /V6 /V8 /V9  display (text5 monitor / VU /
+                               VGA / none -- /V9 plays over a blank screen)
 
 A hand-assembled LOADER parses the command line, opens the file (int 21h),
 walks the chunk table to the PERF stream for the chosen target, loads the
@@ -76,10 +77,10 @@ from typing import List, Optional, Tuple
 from . import dosplayer as D
 from .dosplayer import _Asm, _w
 
-_LOADER_SIZE = 0x1800            # loader + browser + detection + file table, padded
+_LOADER_SIZE = 0x1C00            # loader + browser + detection + file table, padded
 _CAL_THRESH = 6000               # PIT counts for 2048 iterations: above = XT-slow
 _MAX_FILES = 64                  # browser capacity (13 bytes each)
-_LIST_ROWS = 16                  # browser rows on screen (caps panel below)
+_LIST_ROWS = 17                  # browser rows in the file box (rows 1..17)
 
 #: (mode, vis, foreground, sb, fm) for each embedded build
 BUILDS = (("4voice", "", True, False, False),       # 0 FG
@@ -90,13 +91,21 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
           ("tandy", "vu", False, False, False),      # 5 TANVU
           ("1voice", "text2", False, False, False),  # 6 PC1
           ("1voice", "vu", False, False, False),     # 7 PC1VU
-          ("4voice", "vga", False, True, False),     # 8 SBDAC (real scope)
-          ("4voice", "text5", False, True, True))    # 9 SBFM
+          ("4voice", "text5", False, True, False),   # 8 SBDAC (default display)
+          ("4voice", "text5", False, True, True),    # 9 SBFM
+          ("4voice", "vga", False, True, False))     # 10 SBDACV (real VGA scope)
+
+_BANK_OWNER = 8                  # SBDAC embeds the 4 KB wavetable bank...
+_SHARED_BANK = (9, 10)           # ...SBFM + SBDACV reference it (label only)
 
 
 def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
-                    org: int, stream_at: int, capture: dict) -> bytes:
-    """One engine body at `org` reading the shared heap; label map captured."""
+                    org: int, stream_at: int, capture: dict,
+                    bank_at: Optional[int] = None) -> bytes:
+    """One engine body at `org` reading the shared heap; label map captured.
+    `bank_at`: SB builds need the volume-scaled wavetable bank; only the
+    _BANK_OWNER build embeds the 4 KB of tables -- the others pass the owner's
+    `wavetbl` address here and just reference it."""
     real = _Asm.resolve
 
     def grab(self):
@@ -110,18 +119,12 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
             return D._assemble_spk4_fg(1193, 1, b"", D._FG_FS, org=org,
                                        stream_at=stream_at)
         if mode == "4voice":
-            # SB builds carry a square wavetable bank (the DAC's volume-scaled
-            # oscillator; the FM build only needs the label to exist). The baked
-            # divider is a placeholder: the loader patches the SB DAC's PIT
-            # divider AND its DSP time constant from the stream's own header
-            # (_emit_patch_sbdac), so the DMA fetch rate always equals the synth
-            # rate regardless of what is baked here.
-            bank = D._sb_wave_bank("square") if sb else b""
-            div = 100
-            return D._assemble_spk4(div, 160, 1, b"", vis,
+            bank = (D._sb_wave_bank("square")
+                    if sb and bank_at is None else b"")
+            return D._assemble_spk4(100, 160, 1, b"", vis,
                                     D._draw_skip_for(vis, None), sb=sb,
                                     wave_table=bank, fm=fm, org=org,
-                                    stream_at=stream_at)
+                                    stream_at=stream_at, wavetbl_at=bank_at)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
         return D._assemble(1193, 1, 1, sil_bytes, b"", vis,
@@ -136,8 +139,10 @@ def build_rcplay() -> bytes:
     once to fix its own label addresses, then again with the engine-exit
     retarget offsets that depend on them)."""
     sizes = []
-    for mode, vis, fg, sb, fm in BUILDS:
-        sizes.append(len(_assemble_build(mode, vis, fg, sb, fm, 0x100, 0, {})))
+    for i, (mode, vis, fg, sb, fm) in enumerate(BUILDS):
+        sizes.append(len(_assemble_build(mode, vis, fg, sb, fm, 0x100, 0, {},
+                                         bank_at=0 if i in _SHARED_BANK
+                                         else None)))
     orgs, pos = [], 0x100 + _LOADER_SIZE
     for n in sizes:
         orgs.append(pos)
@@ -148,9 +153,11 @@ def build_rcplay() -> bytes:
         raise ValueError("engine builds leave too little heap for streams")
 
     bodies, labels = [], []
-    for (mode, vis, fg, sb, fm), org in zip(BUILDS, orgs):
+    for i, ((mode, vis, fg, sb, fm), org) in enumerate(zip(BUILDS, orgs)):
         cap: dict = {}
-        bodies.append(_assemble_build(mode, vis, fg, sb, fm, org, heap, cap))
+        ba = labels[_BANK_OWNER]["wavetbl"] if i in _SHARED_BANK else None
+        bodies.append(_assemble_build(mode, vis, fg, sb, fm, org, heap, cap,
+                                      bank_at=ba))
         labels.append(cap["labels"])
 
     # the foreground engine quits by NOPping its own back-jump; the browser
@@ -218,7 +225,8 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     """The loader + browser + settings UI. `lp` is the previous pass's label
     map (None on pass A); the engine-exit retargets need it."""
     a = _Asm(0x100)
-    FG, T5, VGA, VU4, TAN, TANVU, PC1, PC1VU, SBDAC, SBFM = range(10)
+    (FG, T5, VGA, VU4, TAN, TANVU, PC1, PC1VU, SBDAC, SBFM,
+     SBDACV) = range(11)
     after_play = (lp or {}).get("after_play", 0)
 
     # ---- retarget every engine's DOS exit to after_play ----------------------
@@ -311,12 +319,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     # NO tandy filter: the SN76489 is write-only — unprobeable — and lives on
     # ISA clone cards too, so a tandy hint always plays (at the configured
     # port); the machine check below only UPGRADES a real Tandy 1000.
-    a.db(0xA0).abs16("p_target")                     # SB DAC: needs DSP + VGA
-    a.db(0x3C, 0x04).db(0x75).rel8("hf2")            # (its scope is mode 13h)
-    a.db(0x80, 0x3E).abs16("sb_hw").db(0x01)
+    a.db(0xA0).abs16("p_target")                     # SB DAC: needs a DSP and
+    a.db(0x3C, 0x04).db(0x75).rel8("hf2")            # a CPU fast enough for a
+    a.db(0x80, 0x3E).abs16("sb_hw").db(0x01)         # per-sample ISR
     a.db(0x75).rel8("hf2d")
-    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)
-    a.db(0x73).rel8("hf2")
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x76).rel8("hf2")                           # fast enough: keep DAC
     a.label("hf2d")
     a.db(0xC6, 0x06).abs16("p_target").db(0x03)
     a.label("hf2")
@@ -400,6 +408,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("go_tandy")                              # VU display works here too
     a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
     _je_far(a, "go_tanvu")
+    _emit_patch_nodraw(a, labels[TAN])               # NONE: blank the scope
     _emit_patch_tport(a, labels[TAN])                # configured SN76489 port
     _emit_patch_pv(a, labels[TAN], orgs[TAN])
     a.label("go_tanvu")
@@ -408,14 +417,17 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("go_1voice")
     a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
     _je_far(a, "go_1vvu")
+    _emit_patch_nodraw(a, labels[PC1])
     _emit_patch_pv(a, labels[PC1], orgs[PC1])
     a.label("go_1vvu")
     _emit_patch_pv(a, labels[PC1VU], orgs[PC1VU])
     a.label("go_fg")                                 # restore the quit-NOPped jmp
     a.db(0xC7, 0x06).bytes(_w(labels[FG]["fgjmp"])).bytes(_w(fg_orig))
     _emit_patch_fg(a, labels[FG], orgs[FG])
-    a.label("go_isr")                                # /V8 vga, /V6 vu, else text5
-    a.db(0xA0).abs16("v_viz")
+    a.label("go_isr")                                # /V9 none -> the FG engine
+    a.db(0xA0).abs16("v_viz")                        # (truly display-free);
+    a.db(0x3C, 0x09)                                 # /V8 vga, /V6 vu, else text5
+    _je_far(a, "go_fg")
     a.db(0x3C, 0x08)
     a.db(0x75).rel8("gi_n8")                         # not a VGA request
     a.db(0x80, 0x3E).abs16("vid_t").db(0x04)         # VGA hardware present?
@@ -429,9 +441,18 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _emit_patch_isr(a, labels[VGA], orgs[VGA])
     a.label("go_vu4")
     _emit_patch_isr(a, labels[VU4], orgs[VU4])
-    a.label("go_sbdac")                              # SB DAC eats the 4voice stream
-    _emit_patch_sbdac(a, labels[SBDAC], orgs[SBDAC])
+    a.label("go_sbdac")                              # SB DAC eats the 4voice
+    a.db(0xA0).abs16("v_viz")                        # stream; text5 by default,
+    a.db(0x3C, 0x08)                                 # the real VGA scope only
+    a.db(0x75).rel8("gsd_t5")                        # on /V8 (+ VGA hardware)
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)
+    a.db(0x72).rel8("gsd_t5")
+    _emit_patch_isr(a, labels[SBDACV], orgs[SBDACV])
+    a.label("gsd_t5")
+    _emit_patch_nodraw(a, labels[SBDAC])
+    _emit_patch_isr(a, labels[SBDAC], orgs[SBDAC])
     a.label("go_sbfm")
+    _emit_patch_nodraw(a, labels[SBFM])
     _emit_patch_isr(a, labels[SBFM], orgs[SBFM])
 
     # ---- after a song: back to the browser, or exit in CLI mode --------------
@@ -495,48 +516,43 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("b_lclick")                              # text cell = pixel/8
     a.db(0xD1, 0xE9).db(0xD1, 0xE9).db(0xD1, 0xE9)   # shr cx,1 x3 (column)
     a.db(0xD1, 0xEA).db(0xD1, 0xEA).db(0xD1, 0xEA)   # shr dx,1 x3 (row)
-    # file list rows 2..17: click selects; click the selected row = play
-    a.db(0x83, 0xFA, 0x02).db(0x72).rel8("bc_1")     # row < 2?
-    a.db(0x83, 0xFA, 0x02 + _LIST_ROWS - 1).db(0x77).rel8("bc_1")
-    a.db(0xA1).abs16("top").db(0x01, 0xD0)           # ax = top + row
-    a.db(0x83, 0xE8, 0x02)                           # ... - 2 = file index
+    # left of the divider = the file box; right = the control panel; the
+    # SYSTEM info panel (rows 19+) matches nothing and is NOT clickable
+    a.db(0x83, 0xF9, 39).db(0x73).rel8("bc_r")       # col >= 39: right panel
+    a.db(0x83, 0xFA, 0x01).db(0x72).rel8("bc_k")     # list rows 1..17: click
+    a.db(0x83, 0xFA, _LIST_ROWS).db(0x77).rel8("bc_k")   # selects; click the
+    a.db(0xA1).abs16("top").db(0x01, 0xD0)           # selected row = play
+    a.db(0x83, 0xE8, 0x01)                           # index = top + row - 1
     a.db(0x3B, 0x06).abs16("fcount")
     a.db(0x73).rel8("bc_k")                          # past the end: ignore
     a.db(0x3B, 0x06).abs16("sel")
     _je_far(a, "b_play")                             # already selected -> play
     a.db(0xA3).abs16("sel")
     a.db(0xE9).rel16("browser")                      # select + redraw
-    a.label("bc_1")                                  # caps row 20: the TANDY
-    a.db(0x83, 0xFA, 20).db(0x75).rel8("bc_1x")      # port zone cycles on click
-    a.db(0x83, 0xF9, 17).db(0x72).rel8("bc_k")
-    a.db(0x83, 0xF9, 27).db(0x77).rel8("bc_k")
-    a.db(0xE8).rel16("cyc_p")
-    a.db(0xE9).rel16("browser")
-    a.label("bc_1x")                                 # button row 22
-    a.db(0x83, 0xFA, 22).db(0x75).rel8("bc_2")
-    a.db(0x83, 0xF9, 2).db(0x72).rel8("bc_k")        # [ PLAY ] cols 2..9
-    a.db(0x83, 0xF9, 9).db(0x77).rel8("bc_1a")
-    a.db(0xE9).rel16("b_play")
-    a.label("bc_1a")
-    a.db(0x83, 0xF9, 13).db(0x72).rel8("bc_k")       # [ SETTINGS ] 13..24
-    a.db(0x83, 0xF9, 24).db(0x77).rel8("bc_1b")
+    a.label("bc_r")                                  # right panel: buttons on
+    a.db(0x83, 0xFA, 2).db(0x75).rel8("bc_r1")       # rows 2/4/6, values on
+    a.db(0xE9).rel16("b_play")                       # rows 9/11/13/15
+    a.label("bc_r1")
+    a.db(0x83, 0xFA, 4).db(0x75).rel8("bc_r2")
     a.db(0xE9).rel16("settings")
-    a.label("bc_1b")
-    a.db(0x83, 0xF9, 28).db(0x72).rel8("bc_k")       # [ QUIT ] 28..35
-    a.db(0x83, 0xF9, 35).db(0x77).rel8("bc_k")
+    a.label("bc_r2")
+    a.db(0x83, 0xFA, 6).db(0x75).rel8("bc_r3")
     a.db(0xE9).rel16("b_quit")
-    a.label("bc_2")                                  # status row 24: click a
-    a.db(0x83, 0xFA, 24).db(0x75).rel8("bc_k")       # value to cycle it
-    a.db(0x83, 0xF9, 16).db(0x77).rel8("bc_2a")      # TARGET zone 0..16
+    a.label("bc_r3")
+    a.db(0x83, 0xFA, 9).db(0x75).rel8("bc_r4")
     a.db(0xE8).rel16("cyc_t")
     a.db(0xE9).rel16("browser")
-    a.label("bc_2a")
-    a.db(0x83, 0xF9, 31).db(0x77).rel8("bc_2b")      # ENGINE zone ..31
+    a.label("bc_r4")
+    a.db(0x83, 0xFA, 11).db(0x75).rel8("bc_r5")
     a.db(0xE8).rel16("cyc_e")
     a.db(0xE9).rel16("browser")
-    a.label("bc_2b")
-    a.db(0x83, 0xF9, 47).db(0x77).rel8("bc_k")       # DISPLAY zone ..47
+    a.label("bc_r5")
+    a.db(0x83, 0xFA, 13).db(0x75).rel8("bc_r6")
     a.db(0xE8).rel16("cyc_v")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_r6")
+    a.db(0x83, 0xFA, 15).db(0x75).rel8("bc_k")
+    a.db(0xE8).rel16("cyc_p")
     a.db(0xE9).rel16("browser")
     a.label("bc_k")
     a.db(0xE9).rel16("b_key")
@@ -581,15 +597,27 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # leave a clean screen
     a.db(0xB8, 0x00, 0x4C).db(0xCD, 0x21)
 
-    # ---- option cyclers (keys, clicks, and the status bar all share these) ---
+    # ---- option cyclers (keys, clicks, and the side panel all share these).
+    # A slow CPU (startup calibration over threshold) HIDES what it can't run:
+    # the per-sample ISR engine and the SB DAC target skip past on the cycle.
     a.label("cyc_t")
     a.db(0xA0).abs16("v_target").db(0xFE, 0xC0)      # target: 0..5 cycle
     a.db(0x3C, 0x06).db(0x72, 0x02).db(0xB0, 0x00)   # wrap past OPL-FM
+    a.db(0x3C, 0x04).db(0x75).rel8("ct_k")           # landing on SB-DAC?
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x76).rel8("ct_k")                          # fast enough: allowed
+    a.db(0xB0, 0x05)                                 # slow: skip to OPL-FM
+    a.label("ct_k")
     a.db(0xA2).abs16("v_target")
     a.db(0xC3)
     a.label("cyc_e")
     a.db(0xA0).abs16("v_force").db(0xFE, 0xC0)       # engine: 0..2 cycle
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)
+    a.db(0x3C, 0x02).db(0x75).rel8("ce_k")           # landing on ISR?
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x76).rel8("ce_k")
+    a.db(0xB0, 0x00)                                 # slow: back to AUTO
+    a.label("ce_k")
     a.db(0xA2).abs16("v_force")
     a.db(0xC3)
     a.label("cyc_p")
@@ -597,15 +625,17 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)   # (C0 / 1E0 / 2C0)
     a.db(0xA2).abs16("v_tport")
     a.db(0xC3)
-    a.label("cyc_v")                                 # display: 0->5->6->8->0
+    a.label("cyc_v")                                 # display: 0>5>6>8>9>0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
     a.db(0x3C, 0x05).db(0x74).rel8("sv6")
     a.db(0x3C, 0x06).db(0x74).rel8("sv8")
+    a.db(0x3C, 0x08).db(0x74).rel8("sv9")
     a.db(0xB0, 0x00).db(0xEB).rel8("svd")
     a.label("sv5"); a.db(0xB0, 0x05).db(0xEB).rel8("svd")
     a.label("sv6"); a.db(0xB0, 0x06).db(0xEB).rel8("svd")
-    a.label("sv8"); a.db(0xB0, 0x08)
+    a.label("sv8"); a.db(0xB0, 0x08).db(0xEB).rel8("svd")
+    a.label("sv9"); a.db(0xB0, 0x09)                 # NONE (blank screen)
     a.label("svd")
     a.db(0xA2).abs16("v_viz")
     a.db(0xC3)
@@ -704,41 +734,56 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.db(0x05).abs16(table)                      # add ax, table
         a.db(0x89, 0xC6)                             # si = ax
         a.db(0xC3)
-    a.label("viz_idx")                               # al 0/5/6/8 -> 0..3
+    a.label("viz_idx")                               # al 0/5/6/8/9 -> 0..4
     a.db(0x3C, 0x05).db(0x74).rel8("vi1")
     a.db(0x3C, 0x06).db(0x74).rel8("vi2")
     a.db(0x3C, 0x08).db(0x74).rel8("vi3")
+    a.db(0x3C, 0x09).db(0x74).rel8("vi4")
     a.db(0xB0, 0x00).db(0xC3)
     a.label("vi1"); a.db(0xB0, 0x01).db(0xC3)
     a.label("vi2"); a.db(0xB0, 0x02).db(0xC3)
     a.label("vi3"); a.db(0xB0, 0x03).db(0xC3)
+    a.label("vi4"); a.db(0xB0, 0x04).db(0xC3)
 
-    a.label("draw_status")                           # shared browser/settings
+    def _val(row, col, attr):                        # puts SI at (row, col)
+        a.db(0xBF).bytes(_w((row * 80 + col) * 2)).db(0xB4, attr)
+        a.db(0xE8).rel16("puts")
+
+    # ---- the browser: bordered two-column layout -----------------------------
+    #   row 0     top border + title
+    #   rows 1-17 file box (left) | control panel (right of the col-39 bar):
+    #             [ PLAY ] r2, [ SETTINGS ] r4, [ QUIT ] r6, then the
+    #             clickable values TARGET r9 / ENGINE r11 / DISPLAY r13 /
+    #             TNYPORT r15
+    #   row 18    separator titled SYSTEM
+    #   rows19-22 info panel, BLUE background = read-only (not clickable)
+    #   row 23    bottom border;  row 24 key hints
+    a.label("draw_browser")
+    a.db(0xE8).rel16("cls")
+    a.db(0xE8).rel16("draw_frame")
+    _puts_at(a, "s_bplay", 2, 42, 0x0F)              # clickable buttons
+    _puts_at(a, "s_bset", 4, 42, 0x0F)
+    _puts_at(a, "s_bquit", 6, 42, 0x0F)
+    _puts_at(a, "s_rt", 9, 42, 0x08)                 # option rows: label +
+    _puts_at(a, "s_re", 11, 42, 0x08)                # clickable value
+    _puts_at(a, "s_rv", 13, 42, 0x08)
+    _puts_at(a, "s_rp", 15, 42, 0x08)
     a.db(0xA0).abs16("v_target")
     a.db(0xE8).rel16("vstr_t")
-    a.db(0xBF).bytes(_w((24 * 80 + 9) * 2)).db(0xB4, 0x0E)
-    a.db(0xE8).rel16("puts")
+    _val(9, 51, 0x0E)
     a.db(0xA0).abs16("v_force")
     a.db(0xE8).rel16("vstr_e")
-    a.db(0xBF).bytes(_w((24 * 80 + 26) * 2)).db(0xB4, 0x0E)
-    a.db(0xE8).rel16("puts")
+    _val(11, 51, 0x0E)
     a.db(0xA0).abs16("v_viz")
     a.db(0xE8).rel16("viz_idx")
     a.db(0xE8).rel16("vstr_v")
-    a.db(0xBF).bytes(_w((24 * 80 + 42) * 2)).db(0xB4, 0x0E)
-    a.db(0xE8).rel16("puts")
-    a.db(0xC3)
-
-    a.label("draw_browser")
-    a.db(0xE8).rel16("cls")
-    _puts_at(a, "s_title", 0, 2, 0x0F)
-    _puts_at(a, "s_bplay", 22, 2, 0x0F)              # clickable buttons
-    _puts_at(a, "s_bset", 22, 13, 0x0F)
-    _puts_at(a, "s_bquit", 22, 28, 0x0F)
-    _puts_at(a, "s_keys", 23, 2, 0x08)
-    _puts_at(a, "s_stat", 24, 2, 0x08)
+    _val(13, 51, 0x0E)
+    a.db(0xA0).abs16("v_tport")
+    a.db(0xE8).rel16("vstr_p")
+    _val(15, 51, 0x0E)
+    _puts_at(a, "s_rhint", 17, 42, 0x08)
+    _puts_at(a, "s_keys", 24, 1, 0x08)
     a.db(0xE8).rel16("draw_caps")
-    a.db(0xE8).rel16("draw_status")
     # scroll window: top <= sel <= top+LIST_ROWS-1
     a.db(0xA1).abs16("sel")
     a.db(0x3B, 0x06).abs16("top")
@@ -761,9 +806,9 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x05).abs16("ftab")
     a.db(0x89, 0xC6)                                 # si = name
     a.db(0x89, 0xE8)                                 # ax = bp (row i)
-    a.db(0x05, 0x02, 0x00)                           # + 2 (list starts row 2)
+    a.db(0x05, 0x01, 0x00)                           # + 1 (list starts row 1)
     a.db(0xB2, 160).db(0xF6, 0xE2)                   # * 160 bytes/row
-    a.db(0x05, 0x08, 0x00)                           # + col 4 (cell*2)
+    a.db(0x05, 0x06, 0x00)                           # + col 3 (cell*2)
     a.db(0x89, 0xC7)                                 # di = cell
     a.db(0x58)                                       # pop idx
     a.db(0x3B, 0x06).abs16("sel")
@@ -854,41 +899,72 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xBE).abs16("s_yes")
     a.db(0xC3)
 
-    # ---- the capability panel (rows 19-20) -----------------------------------
-    def _val(row, col, attr=0x0E):                   # puts SI at (row, col)
-        a.db(0xBF).bytes(_w((row * 80 + col) * 2)).db(0xB4, attr)
-        a.db(0xE8).rel16("puts")
+    # ---- the screen frame: borders + section bars (browser only) -------------
+    a.label("draw_frame")
+    _puts_at(a, "s_btop", 0, 0, 0x07)                # ╔═..╦..═╗
+    _puts_at(a, "s_bsep", 18, 0, 0x07)               # ╠═..╩..═╣
+    _puts_at(a, "s_bbot", 23, 0, 0x07)               # ╚═....═╝
+    a.db(0xB8, 0x00, 0xB8).db(0x8E, 0xC0)            # es = 0xB800
+    a.db(0xB8, 0xBA, 0x07)                           # ax = ║ grey
+    a.db(0xBF).bytes(_w(160))                        # di = row 1, col 0
+    a.db(0xB9).bytes(_w(17))                         # rows 1..17
+    a.label("df_v1")
+    a.db(0x26, 0x89, 0x05)                           # col 0
+    a.db(0x26, 0x89, 0x45, 78)                       # col 39 (divider)
+    a.db(0x26, 0x89, 0x85).bytes(_w(158))            # col 79
+    a.db(0x81, 0xC7).bytes(_w(160))                  # next row
+    a.db(0xE2).rel8("df_v1")
+    a.db(0xB9).bytes(_w(4))                          # info rows 19..22
+    a.label("df_v2")
+    a.db(0x26, 0x89, 0x05)
+    a.db(0x26, 0x89, 0x85).bytes(_w(158))
+    a.db(0x81, 0xC7).bytes(_w(160))
+    a.db(0xE2).rel8("df_v2")
+    _puts_at(a, "s_mtitle", 0, 3, 0x0F)              # titles over the borders
+    _puts_at(a, "s_msys", 18, 3, 0x0F)
+    a.db(0xC3)
 
+    # ---- the SYSTEM info panel (rows 19-22): BLUE background = read-only -----
     a.label("draw_caps")
-    _puts_at(a, "s_ccpu", 19, 2, 0x08)
+    a.db(0xB8, 0x00, 0xB8).db(0x8E, 0xC0)            # es = 0xB800
+    a.db(0xBF).bytes(_w((19 * 80 + 1) * 2))          # blue fill cols 1..78
+    a.db(0xB8, 0x20, 0x17)                           # space, grey-on-blue
+    a.db(0xBB, 0x04, 0x00)                           # 4 rows
+    a.label("dc_f")
+    a.db(0xB9).bytes(_w(78)).db(0xF3, 0xAB)          # rep stosw
+    a.db(0x83, 0xC7, 0x04)                           # skip the border cells
+    a.db(0x4B).db(0x75).rel8("dc_f")                 # dec bx; jnz
+    _puts_at(a, "s_ccpu", 19, 2, 0x17)
     a.db(0xA0).abs16("cpu_t").db(0xE8).rel16("vstr_c")
-    _val(19, 6)
+    _val(19, 6, 0x1F)
     a.db(0xBE).abs16("b_mhz")
-    _val(19, 15)
-    _puts_at(a, "s_cvid", 19, 26, 0x08)
+    _val(19, 15, 0x1F)
+    _puts_at(a, "s_cvid", 19, 26, 0x17)
     a.db(0xA0).abs16("vid_t").db(0xE8).rel16("vstr_d")
-    _val(19, 33)
-    _puts_at(a, "s_cmou", 19, 41, 0x08)
+    _val(19, 32, 0x1F)
+    _puts_at(a, "s_cmou", 19, 40, 0x17)
     a.db(0xA0).abs16("mouse_hw").db(0xE8).rel16("ynstr")
-    _val(19, 47)
-    _puts_at(a, "s_csnd", 20, 2, 0x08)
+    _val(19, 46, 0x1F)
+    _puts_at(a, "s_csnd", 20, 2, 0x17)
     a.db(0xBE).abs16("s_cspk")
-    _val(20, 8)
-    _puts_at(a, "s_ctan", 20, 17, 0x08)              # value = the CONFIGURED
-    a.db(0xA0).abs16("v_tport")                      # port (chip is write-only
-    a.db(0xE8).rel16("vstr_p")                       # -- can't be probed);
-    _val(20, 23)                                     # click it to cycle
-    _puts_at(a, "s_csb", 20, 28, 0x08)
+    _val(20, 8, 0x1F)
+    _puts_at(a, "s_ctan", 20, 17, 0x17)              # shows the CONFIGURED port
+    a.db(0xA0).abs16("v_tport")                      # (write-only chip, no
+    a.db(0xE8).rel16("vstr_p")                       # probe); set it on the
+    _val(20, 23, 0x1F)                               # panel or in settings
+    _puts_at(a, "s_csb", 20, 29, 0x17)
     a.db(0xA0).abs16("sb_hw").db(0x08, 0xC0)         # version when present
     a.db(0x75).rel8("dc_sb")
     a.db(0xBE).abs16("s_no2")
     a.db(0xEB, 0x03)
     a.label("dc_sb")
     a.db(0xBE).abs16("b_sbver")
-    _val(20, 31)
-    _puts_at(a, "s_copl", 20, 41, 0x08)
+    _val(20, 32, 0x1F)
+    _puts_at(a, "s_copl", 20, 41, 0x17)
     a.db(0xA0).abs16("opl_hw").db(0xE8).rel16("ynstr")
-    _val(20, 46)
+    _val(20, 46, 0x1F)
+    _puts_at(a, "s_e1", 21, 2, 0x17)                 # what the engines ARE
+    _puts_at(a, "s_e2", 22, 2, 0x17)
     a.db(0xC3)
 
     # ---- OPL2 register write w/ bus-settle delays (al=reg, ah=val) -----------
@@ -1071,7 +1147,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
 
     # ---- error handlers (menu mode: show, wait, back to the browser) ---------
     for name, msg in (("usage", "usage: RCPLAY [SONG.RCT] [/T|/1|/4|/S|/O] [/F|/X] "
-                       "[/V5|/V6|/V8]\r\n(no file: browse this directory)$"),
+                       "[/V5|/V6|/V8|/V9=none]\r\n(no file: browse this directory)$"),
                       ("e_open", "cannot open file - press a key$"),
                       ("e_fmt", "not an RCT v1 file - press a key$"),
                       ("e_read", "read error - press a key$"),
@@ -1096,25 +1172,41 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.label(label)
         a.bytes(text.encode("cp437") + b"\x00")
 
-    strz("s_title", "RCPLAY 1.2 - RetroComputerist Tracker player")
+    strz("s_mtitle", " RCPLAY 1.2 - RCT player ")
+    strz("s_msys", " SYSTEM (info only) ")
     strz("s_mark", "\x10")                            # CP437 ► pointer
-    strz("s_keys", "\x18\x19 select   ENTER play   S settings   ESC quit   "
-         "(or click; twice = play)")
-    strz("s_stat", "TARGET .......   ENGINE .....   DISPLAY .....")
+    strz("s_keys", "\x18\x19 select  ENTER play  S settings  ESC quit  "
+         "mouse: click twice = play")
     strz("s_settitle", "RCPLAY SETTINGS")
     strz("s_lt", "T)  target  :")
     strz("s_le", "E)  engine  :")
     strz("s_lv", "V)  display :")
     strz("s_lp", "P)  tny port:")
-    strz("s_n1", "target AUTO follows the song's hint, filtered by the")
-    strz("s_n2", "hardware detected below; engine AUTO measures the CPU")
-    strz("s_n3", "display VU works on the speaker targets; SB-DAC has the")
-    strz("s_n4", "real VGA oscilloscope, OPL-FM the text monitor. tny port:")
-    strz("s_n5", "C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards; default by machine")
-    strz("s_back", "T / E / V or click a row   ESC / right-click back")
+    strz("s_n1", "TARGET  AUTO plays the song's own hint on the hardware present")
+    strz("s_n2", "ENGINE  FGND = self-calibrating loop, runs on any CPU, no display")
+    strz("s_n3", "        ISR = timer engine + live displays; hidden on slow CPUs")
+    strz("s_n4", "DISPLAY NONE = play over a blank screen (slow video / recording)")
+    strz("s_n5", "TNYPORT C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards; auto default")
+    strz("s_back", "T / E / V / P or click a row   ESC / right-click back")
     strz("s_bplay", "[ PLAY ]")
     strz("s_bset", "[ SETTINGS ]")
     strz("s_bquit", "[ QUIT ]")
+    strz("s_rt", "TARGET")
+    strz("s_re", "ENGINE")
+    strz("s_rv", "DISPLAY")
+    strz("s_rp", "TNYPORT")
+    strz("s_rhint", "right-click: settings")
+    strz("s_e1", "ENGINES: FGND = calibrated loop, any CPU, no display."
+         "  ISR = timer +")
+    strz("s_e2", "live displays, needs a fast CPU (AUTO measures and picks)")
+    a.label("s_btop")                                # ╔═..═╦═..═╗ + NUL
+    a.bytes(bytes([0xC9]) + bytes([0xCD]) * 38 + bytes([0xCB]) +
+            bytes([0xCD]) * 39 + bytes([0xBB]) + b"\x00")
+    a.label("s_bsep")                                # ╠═..═╩═..═╣
+    a.bytes(bytes([0xCC]) + bytes([0xCD]) * 38 + bytes([0xCA]) +
+            bytes([0xCD]) * 39 + bytes([0xB9]) + b"\x00")
+    a.label("s_bbot")                                # ╚═......═╝
+    a.bytes(bytes([0xC8]) + bytes([0xCD]) * 78 + bytes([0xBC]) + b"\x00")
     strz("s_ccpu", "CPU")
     strz("s_cvid", "VIDEO")
     strz("s_cmou", "MOUSE")
@@ -1148,7 +1240,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     for label, vals in (("t_tgt", ("AUTO", "TANDY", "1VOICE", "4VOICE",
                                    "SB-DAC", "OPL-FM")),
                         ("t_eng", ("AUTO", "FGND", "ISR")),
-                        ("t_viz", ("DFLT", "TXT5", "VU", "VGA"))):
+                        ("t_viz", ("DFLT", "TXT5", "VU", "VGA", "NONE"))):
         a.label(label)
         for v in vals:
             a.bytes(v.encode("ascii").ljust(6, b"\x20") + b"\x00")
@@ -1265,26 +1357,29 @@ def _emit_patch_isr(a: _Asm, lab: dict, entry: int) -> None:
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)
 
 
-def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
-    """SB DAC: the 4voice ISR patches PLUS the DSP time constant, so the DMA
-    fetch rate equals the synth (ISR) rate for THIS stream's divider. Freezing
-    the DAC rate while the ISR ran at the stream's own rate was the broken
-    output. TC = 256 - round(div * 1e6/PIT) = 256 - ((div*54924 + 0x8000) >> 16)
-    -- exact over every mix rate the tracker emits (div 25..200)."""
-    _emit_patch_common(a, lab)
-    a.db(0xA1).abs16("phdr", 2)                      # ax = divider
-    _patch(a, lab["imm_div"])
-    a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
-    _patch(a, lab["sampsub"])
-    a.db(0xA1).abs16("phdr", 2)                      # ax = divider again
-    a.db(0xBB).bytes(_w(54924))                      # bx = round(1e6/PIT * 2^16)
-    a.db(0xF7, 0xE3)                                 # mul bx -> dx:ax
-    a.db(0x05, 0x00, 0x80)                           # add ax,0x8000 (round)
-    a.db(0x83, 0xD2, 0x00)                           # adc dx,0  -> dx = div*1e6/PIT
-    a.db(0xB8, 0x00, 0x01)                           # ax = 256
-    a.db(0x29, 0xD0)                                 # sub ax,dx  (al = time constant)
-    a.db(0xA2).bytes(_w(lab["imm_sbtc"]))            # mov [imm_sbtc], al
-    a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # jmp engine
+def _emit_patch_nodraw(a: _Asm, lab: dict) -> None:
+    """DISPLAY NONE (v_viz 9): NOP the engine's `call drawframe` and `call
+    blit` so it plays over a blank screen (zero render cost, keys still
+    polled). Any other display RESTORES the original calls -- engine bodies
+    persist across plays, so both directions must be written every time."""
+    global _local_n
+    _local_n += 1
+    nod, done = f"_nd{_local_n}", f"_ne{_local_n}"
+    calls = []
+    for site, target in (("wait", "drawframe"), ("dw_blit", "blit")):
+        rel = (lab[target] - (lab[site] + 3)) & 0xFFFF
+        calls.append((lab[site], bytes([0xE8, rel & 0xFF, (rel >> 8) & 0xFF])))
+    a.db(0x80, 0x3E).abs16("v_viz").db(0x09)
+    a.db(0x74).rel8(nod)
+    for addr, orig in calls:                         # restore the E8 rel16s
+        a.db(0xC7, 0x06).bytes(_w(addr)).bytes(orig[:2])
+        a.db(0xC6, 0x06).bytes(_w(addr + 2)).db(orig[2])
+    a.db(0xEB).rel8(done)
+    a.label(nod)
+    for addr, _orig in calls:                        # 3 x NOP each call site
+        a.db(0xC7, 0x06).bytes(_w(addr)).bytes(b"\x90\x90")
+        a.db(0xC6, 0x06).bytes(_w(addr + 2)).db(0x90)
+    a.label(done)
 
 
 def _emit_patch_fg(a: _Asm, lab: dict, entry: int) -> None:

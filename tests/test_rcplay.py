@@ -12,16 +12,20 @@ from mcs_convert.streams import perf_chunks
 
 
 def _labels_and_orgs():
-    sizes = [len(RP._assemble_build(*b, 0x100, 0, {})) for b in RP.BUILDS]
+    sizes = [len(RP._assemble_build(*b, 0x100, 0, {},
+                                    bank_at=0 if i in RP._SHARED_BANK else None))
+             for i, b in enumerate(RP.BUILDS)]
     orgs, pos = [], 0x100 + RP._LOADER_SIZE
     for n in sizes:
         orgs.append(pos)
         pos += n
     heap = (pos + 15) & ~15
     labels = []
-    for b, org in zip(RP.BUILDS, orgs):
+    for i, (b, org) in enumerate(zip(RP.BUILDS, orgs)):
         cap = {}
-        RP._assemble_build(*b, org, heap, cap)
+        ba = (labels[RP._BANK_OWNER]["wavetbl"] if i in RP._SHARED_BANK
+              else None)
+        RP._assemble_build(*b, org, heap, cap, bank_at=ba)
         labels.append(cap["labels"])
     return labels, orgs, heap
 
