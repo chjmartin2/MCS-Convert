@@ -111,6 +111,13 @@ def test_tandy_port_is_remapped_not_probed():
     loader = com[:RP._LOADER_SIZE]
     assert b"@C0" in loader and b"@1E0" in loader and b"@2C0" in loader
     assert struct.pack("<H", 0x1E0) + struct.pack("<H", 0x2C0) in loader
+    # ...and the machine-aware default: not a real Tandy -> v_tport = 1 (@1E0)
+    labels, orgs, heap = _labels_and_orgs()
+    _, lab = RP._build_loader(labels, orgs, heap, 0xFFF0 - heap, 0, None)
+    default_poke = (b"\x80\x3E" + struct.pack("<H", lab["tandy_hw"]) + b"\x01"
+                    b"\x74\x05"
+                    b"\xC6\x06" + struct.pack("<H", lab["v_tport"]) + b"\x01")
+    assert default_poke in loader
 
 
 def test_saved_rct_carries_streams_rcplay_can_pick():

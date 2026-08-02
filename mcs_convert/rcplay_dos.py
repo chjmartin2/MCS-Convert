@@ -43,10 +43,12 @@ also lives on ISA clone cards (TNDY et al.) and DOSBox's tandy=on outside
 real Tandy machines — so a tandy hint always plays, and the machine check
 only UPGRADES a hint-less song on a real Tandy 1000. The settings screen's
 "tny port" (also clickable on the caps panel) picks the physical chip port:
-0xC0 (real Tandy/PCjr, DOSBox), or 0x1E0/0x2C0 for clone cards (0xC0 is
-the AT's second DMA controller, which is why the cards moved). The engines
-carry 0xC0 in their streams as the LOGICAL port; a patched `tport` word
-remaps it on the way out.
+0xC0 (real Tandy/PCjr, DOSBox machine=tandy), or 0x1E0/0x2C0 for clone
+cards (0xC0 is the AT's second DMA controller, which is why the cards
+moved). The DEFAULT is machine-aware: @C0 on a detected Tandy 1000, @1E0
+everywhere else (the TNDY standard, and where DOSBox-X puts Tandy sound on
+non-Tandy machines). The engines carry 0xC0 in their streams as the
+LOGICAL port; a patched `tport` word remaps it on the way out.
 
 Scalability: with no /F or /X the loader uses the startup calibration — a
 slow (XT-class) CPU gets the calibrated FOREGROUND engine, a fast one gets
@@ -961,6 +963,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x75).rel8("dt_tn")
     a.db(0xC6, 0x06).abs16("tandy_hw").db(0x01)
     a.label("dt_tn")
+    # default PSG port BY MACHINE: a real Tandy/PCjr has the chip at 0xC0; on
+    # anything else a PSG can only be a clone card, whose standard home is
+    # 0x1E0 (TNDY, DOSBox-X's non-Tandy mapping). Still user-cyclable.
+    a.db(0x80, 0x3E).abs16("tandy_hw").db(0x01)
+    a.db(0x74).rel8("dt_tp")
+    a.db(0xC6, 0x06).abs16("v_tport").db(0x01)       # not a Tandy -> @1E0
+    a.label("dt_tp")
     # video tier: VGA BIOS (1A00) > EGA (12h/10h) > equipment word CGA/MDA;
     # a Tandy machine's CGA-tier video is its own thing (160x200x16)
     a.db(0xB8).bytes(_w(0x1A00)).db(0xCD, 0x10)
@@ -1101,7 +1110,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_n2", "hardware detected below; engine AUTO measures the CPU")
     strz("s_n3", "display VU works on the speaker targets; SB-DAC has the")
     strz("s_n4", "real VGA oscilloscope, OPL-FM the text monitor. tny port:")
-    strz("s_n5", "C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards (write-only chip)")
+    strz("s_n5", "C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards; default by machine")
     strz("s_back", "T / E / V or click a row   ESC / right-click back")
     strz("s_bplay", "[ PLAY ]")
     strz("s_bset", "[ SETTINGS ]")
