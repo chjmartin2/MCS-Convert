@@ -118,18 +118,26 @@ def mono_stream(flat: FlatSong, arp: bool = True,
     """(stream, total_ticks, tick_seconds) of [count][port,val]* beeper records.
 
     With `arp` the one voice cycles every sounding tone (octave-up below
-    ~110 Hz) on a FIXED ~62 Hz clock -- each musical sub-tick is subdivided into
-    N equal slots so the arp step stays ~16 ms regardless of tempo (N=1 when the
-    sub-tick is already that short, so fast songs are unchanged and note timing
-    is never made coarser -- slots align to sub-tick boundaries). Without `arp`
-    it takes the highest note at sub-tick resolution. Volume is ignored (1 bit).
-    The returned tick_seconds is the record period the caller must clock the
-    stream at (= sub-tick/N for the arp, = sub-tick otherwise)."""
+    ~110 Hz) on a FIXED ~62 Hz clock, decoupled from tempo in BOTH directions:
+    a slow sub-tick is subdivided into N equal slots (finer grid), a fast one
+    advances the cycle only every `stride`-th sub-tick (the pick HOLDS in
+    between, so those records are a single count-0 byte). Either way the step
+    lands nearest ~16 ms. Note timing is never coarsened: every sub-tick still
+    re-evaluates the sounding set, so onsets/releases land exactly -- stride
+    only paces the cycling. (Fast songs also shrink: at 180 BPM the arp used
+    to retune every 10 ms sub-tick, which bloated the stream past RCPLAY's
+    heap.) Without `arp` it takes the highest note at sub-tick resolution.
+    Volume is ignored (1 bit). The returned tick_seconds is the record period
+    the caller must clock the stream at (= sub-tick/N)."""
     from .audio import octave_up_to_floor
     rows = _voice_rows(flat)
     noise = flat.channels[3].kind == "noise"
     sub_s = flat.subtick_seconds
-    n_sub = max(1, min(_ARP_MAX_SUBDIV, math.ceil(sub_s / _ARP_STEP))) if arp else 1
+    if arp:
+        n_sub = max(1, min(_ARP_MAX_SUBDIV, round(sub_s / _ARP_STEP)))
+        stride = max(1, round(_ARP_STEP / sub_s)) if n_sub == 1 else 1
+    else:
+        n_sub, stride = 1, 1
     tick_s = sub_s / n_sub
     out = bytearray()
     idx = 0
@@ -167,7 +175,7 @@ def mono_stream(flat: FlatSong, arp: bool = True,
             if not tone:
                 emit(None)
             elif arp:
-                emit(float(ups[idx % len(ups)]))
+                emit(float(ups[(idx // stride) % len(ups)]))
                 idx += 1
             else:
                 emit(float(max(tone)))
