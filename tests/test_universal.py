@@ -408,9 +408,17 @@ def test_sb_fm_puts_tones_on_the_opl2_and_noise_on_the_dac():
     def isr_hz(com):
         i = com.index(bytes([0xB0, 0x36, 0xE6, 0x43])) + 4
         return D._PIT_HZ / (com[i + 1] | (com[i + 2] << 8))
+
+    def dac_hz(com):
+        # the DAC build has NO PIT rate -- the DSP time constant is its clock
+        # (cmd 0x40, then the baked TC byte in the next `mov al,x; out`)
+        j = com.index(bytes([0xB0, 0x40, 0xEE])) + 3
+        while not (com[j] == 0xB0 and com[j + 2] == 0xEE):
+            j += 1
+        return 1_000_000.0 / (256 - com[j + 1])
     assert isr_hz(fm) < 400                           # a few hundred Hz
-    assert isr_hz(dac) > 10000                        # the DAC must run at Fs
-    assert isr_hz(dac) / isr_hz(fm) > 50
+    assert dac_hz(dac) > 10000                        # the DAC must run at Fs
+    assert dac_hz(dac) / isr_hz(fm) > 50
     # the OPL pitch encoding is accurate across the range
     for freq in (65.41, 261.63, 440.0, 1046.5, 4186.0):
         block, fnum = D._opl_fnum(freq)

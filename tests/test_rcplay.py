@@ -32,8 +32,10 @@ def _labels_and_orgs():
 
 def test_rcplay_builds_and_is_com_sized():
     com = RP.build_rcplay()
-    assert 20 * 1024 < len(com) < 34 * 1024           # loader + 10 engines
-    assert 0xFFF0 - 0x100 - len(com) > 32 * 1024      # plenty of stream heap
+    assert 20 * 1024 < len(com) < 34 * 1024           # loader + 11 engines
+    # stream heap: the largest real-world PERF stream (Mega Man II 1-voice)
+    # is ~25 KB; keep at least 30 KB of headroom
+    assert 0xFFF0 - 0x100 - len(com) > 30 * 1024
     assert com[0] == 0xC7                             # engine-exit retarget pokes
     assert b"RCPLAY" in com and b"RCT" in com         # UI text present
 
@@ -81,7 +83,10 @@ def test_loader_patches_every_engine_immediate():
                 and lines[j + 1].op_str == "ax"):
             entries.add(int(ins.op_str.split("0x")[1], 16))
     for (mode, vis, fg, sb, fm), lab in zip(RP.BUILDS, labels):
-        assert {lab["imm_total_a"], lab["imm_total_b"], lab["imm_div"]} <= stores
+        dac = sb and not fm                           # DSP-clocked: no PIT div
+        assert {lab["imm_total_a"], lab["imm_total_b"]} <= stores
+        if not dac:
+            assert lab["imm_div"] in stores
         if fg:
             assert {lab["imm_calM"], lab["imm_calref"]} <= stores
         elif mode == "4voice":

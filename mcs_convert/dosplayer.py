@@ -2456,14 +2456,154 @@ def _emit_sb_init(a: "_Asm", sb_port: int) -> None:
     _emit_sb_write(a, 0xD1)                          # DSP cmd 0xD1: speaker on
 
 
-# NOTE on DAC feeding: a tiny auto-init DMA loop buffer (the "Goldplay" trick)
-# was tried and REVERTED -- real ISA DMA fetches byte-by-byte so it works on
-# hardware, but emulators fetch DMA in mixer-sized chunks and replay the same
-# few bytes as a coarse buzz. Direct DAC (cmd 0x10 per sample, one non-blocking
-# busy check, PIT-paced) is emulator- and hardware-correct, and has NO DSP
-# sample rate to mismatch. The old "direct DAC pegs the CPU" finding was the
-# SPINNING status polls, not the writes -- the rewrite polls once and drops the
-# sample if busy.
+# -- SB DAC feeding: IRQ-driven double-buffered auto-init DMA -----------------
+# The standard game/demo architecture, and the only one that is right on BOTH
+# real ISA and emulators: the DSP consumes an auto-init DMA ring of 2 blocks at
+# its own clock and raises its IRQ after each block; the handler synthesizes
+# the next block (applying sub-tick events at their exact sample positions).
+# The DSP is the ONLY audio clock -- no PIT audio ISR at all. Two earlier
+# approaches both failed: a tiny 4-byte "Goldplay" loop buffer works on real
+# ISA (byte-by-byte fetches) but emulators fetch DMA in mixer-sized chunks and
+# replay the same 4 bytes as a coarse buzz; per-sample direct DAC (cmd 0x10)
+# was crushingly slow under emulation.
+_SB_BLOCK = 256                  # samples per IRQ (~21 ms at ~12 kHz)
+_SB_RING = 2 * _SB_BLOCK         # the auto-init window (2 blocks)
+_SB_BUFRES = 2 * _SB_RING        # reserve 2x, so a 64 KB DMA-page crossing can
+#                                  always be dodged by starting at the boundary
+
+
+def _sb_time_constant(fs: float) -> int:
+    """DSP time constant for a mono playback rate (cmd 0x40): 256 - 1e6/rate."""
+    return max(1, min(255, 256 - round(1_000_000.0 / fs)))
+
+
+def _emit_sb_dac_start(a: "_Asm", sb_port: int, divider: int) -> None:
+    """Hook + unmask IRQ5 AND IRQ7 (the two classic SB lines -- ack'ing an
+    interrupt that doesn't come costs nothing, guessing wrong costs silence),
+    point DMA channel 1 at a page-safe window of `sbbuf`, set the DSP rate
+    (imm_sbtc, patchable -- RCPLAY computes it from the stream's divider), and
+    start auto-init 8-bit output with a block IRQ every _SB_BLOCK samples."""
+    for vec, off, seg in ((0x34, "old5o", "old5s"), (0x3C, "old7o", "old7s")):
+        a.db(0x26, 0xA1, vec, 0x00).db(0xA3).abs16(off)      # save vector
+        a.db(0x26, 0xA1, vec + 2, 0x00).db(0xA3).abs16(seg)
+        a.db(0x26, 0xC7, 0x06, vec, 0x00).abs16("isr")       # hook it
+        a.db(0x26, 0x8C, 0x0E, vec + 2, 0x00)
+    a.db(0xE4, 0x21).db(0xA2).abs16("oldpic")        # save the PIC mask
+    a.db(0x24, 0x5F).db(0xE6, 0x21)                  # unmask IRQ5 + IRQ7
+    # physical = CS*16 + sbbuf; if the ring would cross a 64 KB DMA page,
+    # start it AT the boundary instead (the reserve guarantees room)
+    a.db(0x8C, 0xC8).db(0x89, 0xC6)                  # ax = cs; si = ax
+    a.db(0xB9, 0x0C, 0x00).db(0xD3, 0xEE)            # si >>= 12 (page bits)
+    a.db(0xB9, 0x04, 0x00).db(0xD3, 0xE0)            # ax <<= 4
+    a.db(0x05).abs16("sbbuf")                        # ax += sbbuf (offset)
+    a.db(0x83, 0xD6, 0x00)                           # adc si,0 (page += carry)
+    a.db(0xC7, 0x06).abs16("fillbase").abs16("sbbuf")
+    a.db(0x3D).bytes(_w(0x10000 - _SB_RING))         # ring fits this page?
+    a.db(0x76).rel8("sq_ok")
+    a.db(0x89, 0xC2)                                 # dx = offset
+    a.db(0x31, 0xC0).db(0x29, 0xD0)                  # ax = 0x10000 - offset
+    a.db(0x89, 0xC3)                                 # bx = the gap
+    a.db(0x81, 0xC3).abs16("sbbuf")                  # bx = sbbuf + gap
+    a.db(0x89, 0x1E).abs16("fillbase")
+    a.db(0x31, 0xC0)                                 # DMA offset = page start
+    a.db(0x46)                                       # page += 1
+    a.label("sq_ok")
+    a.db(0x8B, 0x1E).abs16("fillbase")               # fill vars for the ISR
+    a.db(0x89, 0x1E).abs16("fillptr")
+    a.db(0x81, 0xC3).bytes(_w(_SB_RING))
+    a.db(0x89, 0x1E).abs16("fillend")
+    a.db(0x50)                                       # push ax (DMA offset)
+    a.db(0xBA, 0x0A, 0x00).db(0xB0, 0x05).db(0xEE)   # mask channel 1
+    a.db(0xBA, 0x0C, 0x00).db(0xEE)                  # clear the flip-flop
+    a.db(0xBA, 0x0B, 0x00).db(0xB0, 0x59).db(0xEE)   # single/auto-init/read ch1
+    a.db(0x58)                                       # pop ax
+    a.db(0xBA, 0x02, 0x00).db(0xEE).db(0x88, 0xE0).db(0xEE)   # addr lo, hi
+    a.db(0x89, 0xF0).db(0xBA, 0x83, 0x00).db(0xEE)   # page (al = si low byte)
+    a.db(0xB8).bytes(_w(_SB_RING - 1))               # count = ring size - 1
+    a.db(0xBA, 0x03, 0x00).db(0xEE).db(0x88, 0xE0).db(0xEE)
+    a.db(0xBA, 0x0A, 0x00).db(0xB0, 0x01).db(0xEE)   # unmask channel 1
+    a.db(0xBA).bytes(_w(sb_port + 0x0C))             # DSP: rate + block + go
+    _emit_sb_write(a, 0x40)                          # set time constant
+    _emit_sb_poll(a)
+    a.db(0xB0)
+    a.label("imm_sbtc"); a.db(_sb_time_constant(_PIT_HZ / divider))
+    a.db(0xEE)
+    _emit_sb_write(a, 0x48)                          # block size (len-1)
+    _emit_sb_write(a, (_SB_BLOCK - 1) & 0xFF)
+    _emit_sb_write(a, (_SB_BLOCK - 1) >> 8)
+    _emit_sb_write(a, 0x1C)                          # start auto-init output
+
+
+def _emit_sb_dac_stop(a: "_Asm", sb_port: int) -> None:
+    """Teardown: stop auto-init, mask the DMA channel, restore PIC + vectors."""
+    a.db(0xBA).bytes(_w(sb_port + 0x0C))
+    _emit_sb_write(a, 0xDA)                          # exit auto-init DMA
+    a.db(0xBA, 0x0A, 0x00).db(0xB0, 0x05).db(0xEE)   # mask channel 1
+    a.db(0xA0).abs16("oldpic").db(0xE6, 0x21)        # restore the PIC mask
+    a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # es = 0
+    for vec, off, seg in ((0x34, "old5o", "old5s"), (0x3C, "old7o", "old7s")):
+        a.db(0xA1).abs16(off).db(0x26, 0xA3, vec, 0x00)
+        a.db(0xA1).abs16(seg).db(0x26, 0xA3, vec + 2, 0x00)
+
+
+def _emit_sb_block_isr(a: "_Asm", sb_port: int, total_subs: int,
+                       capture: bool) -> None:
+    """The SB IRQ handler: fill the next _SB_BLOCK samples of the ring,
+    applying each due sub-tick's stream events at its exact sample position,
+    then ack the DSP and the PIC. This IS the whole audio engine -- the DSP's
+    consumption clock paces everything."""
+    a.db(0x50, 0x53, 0x51, 0x52, 0x56, 0x57, 0x1E)   # push ax,bx,cx,dx,si,di,ds
+    a.db(0x0E, 0x1F)                                 # ds = cs
+    a.db(0x8B, 0x3E).abs16("fillptr")                # di = fill position
+    a.db(0xB9).bytes(_w(_SB_BLOCK))                  # cx = samples to render
+    a.label("sd_fill")
+    _emit_sb_synth_sample(a, capture)                # al = sample (no cx/dx/di)
+    a.db(0x88, 0x05).db(0x47)                        # mov [di],al; inc di
+    a.db(0xFF, 0x0E).abs16("sampctr")                # a sub-tick boundary?
+    a.db(0x75).rel8("sd_ns")
+    a.db(0x51, 0x57)                                 # push cx, di
+    a.db(0xA1).abs16("sampsub").db(0xA3).abs16("sampctr")
+    a.db(0x83, 0x3E).abs16("ticksleft").db(0x00)     # song end: rewind (repeat)
+    a.db(0x75).rel8("sd_apply")
+    a.db(0xC7, 0x06).abs16("ticksleft")
+    a.label("imm_total_b"); a.bytes(_w(total_subs))
+    a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")
+    a.label("sd_apply")
+    a.db(0x8B, 0x36).abs16("streamptr")              # walk one record
+    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb (nchanges); cx
+    a.db(0xE3).rel8("sd_noev")
+    a.label("sd_evl")
+    a.db(0xAC).db(0x88, 0xC2)                        # voice | level<<4
+    a.db(0x24, 0x0F).db(0x30, 0xE4)
+    a.db(0x89, 0xC7)                                 # di = voice (ours is saved)
+    a.db(0x89, 0xC3).db(0x01, 0xDB)                  # bx = voice*2
+    a.db(0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA)   # level -> table:
+    a.db(0x88, 0xD6).db(0x30, 0xD2)                  # dx = level*256
+    a.db(0x81, 0xC2).abs16("wavetbl")
+    a.db(0x89, 0x97).abs16("wptr")                   # [wptr+bx] = table
+    a.db(0xAD)                                        # lodsw (the note word)
+    a.db(0x89, 0x87).abs16("inc")                    # [inc+bx] = ax (no phase
+    a.db(0xAC).db(0x88, 0x85).abs16("viz")           # reset: continuous retune)
+    a.db(0x08, 0xC0).db(0x74).rel8("sd_nostr")
+    a.db(0xC6, 0x85).abs16("strike").db(0x01)        # VU onset latch
+    a.label("sd_nostr")
+    a.db(0xE2).rel8("sd_evl")
+    a.label("sd_noev")
+    a.db(0x89, 0x36).abs16("streamptr")
+    a.db(0xFF, 0x0E).abs16("ticksleft")
+    a.db(0x5F, 0x59)                                 # pop di, cx
+    a.label("sd_ns")
+    a.db(0x49)                                       # dec cx (block done?)
+    a.db(0x74, 0x03).db(0xE9).rel16("sd_fill")       # jz +3; jmp near fill
+    a.db(0x3B, 0x3E).abs16("fillend")                # wrap the ring
+    a.db(0x72).rel8("sd_nw")
+    a.db(0x8B, 0x3E).abs16("fillbase")
+    a.label("sd_nw")
+    a.db(0x89, 0x3E).abs16("fillptr")
+    a.db(0xBA).bytes(_w(sb_port + 0x0E)).db(0xEC)    # ack the DSP 8-bit IRQ
+    a.db(0xB0, 0x20).db(0xE6, 0x20)                  # PIC EOI
+    a.db(0x1F, 0x5F, 0x5E, 0x5A, 0x59, 0x5B, 0x58)   # pop ds,di,si,dx,cx,bx,ax
+    a.db(0xCF)                                       # iret
 
 
 def _emit_opl_write(a: "_Asm", reg: int, val: int) -> None:
@@ -2591,18 +2731,17 @@ def _opl_note_word(freq: float) -> int:
     return (fnum & 0xFF) | ((0x20 | (block << 2) | (fnum >> 8)) << 8)
 
 
-def _emit_sb_synth_out(a: "_Asm", sb_port: int, fm: bool = False,
-                       capture: bool = False) -> None:
-    """One 8-bit sample for the SoundBlaster DAC: a real MIX, not a voice count.
-
-    Each voice looks its level up in its own volume-scaled wavetable (`wptr`
-    points at wavetbl + level*256), so a voice contributes a continuous
-    amplitude -- its actual waveform at its note's volume -- rather than a
-    +/-AMP sign bit. The four levels sum in BX (16-bit, so the mix can't wrap
-    the way a byte accumulator did) and the total lands in the DAC's range."""
+def _emit_sb_synth_sample(a: "_Asm", capture: bool = False) -> None:
+    """Synthesize one 8-bit sample for the SoundBlaster DAC into AL (and AH):
+    a real MIX, not a voice count. Each voice looks its level up in its own
+    volume-scaled wavetable (`wptr` points at wavetbl + level*256), so a voice
+    contributes a continuous amplitude -- its actual waveform at its note's
+    volume -- rather than a +/-AMP sign bit. The four levels sum in BX
+    (16-bit, so the mix can't wrap the way a byte accumulator did). Clobbers
+    AX/BX/SI; leaves CX/DX/DI alone (the block-fill loop owns those)."""
     a.db(0x31, 0xDB)                                 # xor bx,bx (16-bit signed sum)
-    for i in range(0 if fm else _SPK4_TONES):        # FM: tones are on the OPL2,
-        a.db(0xA1).abs16("acc", i * 2)               # so the DAC only mixes noise
+    for i in range(_SPK4_TONES):
+        a.db(0xA1).abs16("acc", i * 2)               # mov ax,[acc+i]
         a.db(0x03, 0x06).abs16("inc", i * 2)         # add ax,[inc+i]
         a.db(0xA3).abs16("acc", i * 2)               # mov [acc+i],ax
         a.db(0x8B, 0x36).abs16("wptr", i * 2)        # mov si,[wptr+i] (volume table)
@@ -2629,21 +2768,7 @@ def _emit_sb_synth_out(a: "_Asm", sb_port: int, fm: bool = False,
     a.label("sb_nhi")
     a.db(0x8A, 0x04).db(0x98).db(0x01, 0xC3)         # mov al,[si]; cbw; add bx,ax
     a.label("sb_nmute")
-    # sample = mix + 0x80 (signed level -> 0..255), then DIRECT DAC: DSP cmd
-    # 0x10 + the byte, PIT-paced. A tiny 4-byte auto-init DMA loop (Goldplay
-    # style) sounded fine on real ISA (byte-by-byte fetches) but is GARBAGE in
-    # emulators, which fetch DMA in mixer-sized chunks and so replay the same
-    # 4 bytes as a buzzing 4-sample groan. Direct DAC has no DSP sample rate
-    # at all -- the timer is the only clock -- so there is no rate to
-    # mismatch. One non-blocking busy check; a busy DSP just drops the sample
-    # (the previous level holds for 1/Fs -- inaudible).
     a.db(0x88, 0xD8).db(0x04, 0x80).db(0x88, 0xC4)   # al=bl; add al,0x80; ah=al
-    a.db(0xBA).bytes(_w(sb_port + 0x0C))             # dx = DSP write port
-    a.db(0xEC).db(0xA8, 0x80)                        # in al,dx; test bit7 (busy)
-    a.db(0x75).rel8("sb_wskip")
-    a.db(0xB0, 0x10).db(0xEE)                        # cmd 0x10: direct 8-bit DAC
-    a.db(0x88, 0xE0).db(0xEE)                        # mov al,ah; out (the sample)
-    a.label("sb_wskip")
     if capture:
         # log the ACTUAL 8-bit output into a 256-byte ring, so the scope can
         # draw the real mixed waveform instead of a synthetic reconstruction
@@ -2703,7 +2828,8 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
                    sb_port: int = _SB_PORT, wave_table: bytes = b"",
                    wave: str = "square", fm: bool = False, org: int = 0x100,
                    stream_at: Optional[int] = None,
-                   wavetbl_at: Optional[int] = None) -> bytes:
+                   wavetbl_at: Optional[int] = None,
+                   sbbuf_at: Optional[int] = None) -> bytes:
     """The 4-voice software-mixed PC-speaker engine. PIT ch0 fires the ISR at Fs;
     each interrupt it advances the phase accumulators (3 squares + an LFSR noise
     voice), delta-sigma modulates the summed bits to the speaker, and every
@@ -2727,18 +2853,19 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xB8, video_mode, 0x00).db(0xCD, 0x10)  # mov ax,000N; int 0x10
         a.db(0x8C, 0xC8).db(0x05, 0x00, 0x10)        # mov ax,cs; add ax,0x1000
         a.db(0xA3).abs16("bufseg")                   # [bufseg] = back-buffer segment
-    # ---- start: hook INT 8, set up the speaker, program the sample timer -------
+    dac = sb and not fm                              # the DSP-clocked DMA engine
+    # ---- start: hook the audio interrupt, set up the device, start the clock ---
     a.db(0xFA)                                       # cli
     a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # xor ax,ax; es=0
-    a.db(0x26, 0xA1, 0x20, 0x00).db(0xA3).abs16("old_off")   # save INT8 vector
-    a.db(0x26, 0xA1, 0x22, 0x00).db(0xA3).abs16("old_seg")
-    a.db(0x26, 0xC7, 0x06, 0x20, 0x00).abs16("isr")  # [es:0x20] = isr
-    a.db(0x26, 0x8C, 0x0E, 0x22, 0x00)               # [es:0x22] = cs
+    if not dac:                                      # PIT-paced engines: INT 8
+        a.db(0x26, 0xA1, 0x20, 0x00).db(0xA3).abs16("old_off")   # save vector
+        a.db(0x26, 0xA1, 0x22, 0x00).db(0xA3).abs16("old_seg")
+        a.db(0x26, 0xC7, 0x06, 0x20, 0x00).abs16("isr")  # [es:0x20] = isr
+        a.db(0x26, 0x8C, 0x0E, 0x22, 0x00)               # [es:0x22] = cs
     if sb:                                           # SoundBlaster: reset DSP + speaker on
         _emit_sb_init(a, sb_port)
         if fm:                                       # ...and voice the OPL2
             _emit_opl_init(a, wave)
-        # (DAC needs nothing more: direct-DAC writes are per-sample, PIT-paced)
     else:
         a.db(0xE4, 0x61).db(0xA2).abs16("old61")     # in al,0x61; save
         if mcs:
@@ -2761,10 +2888,13 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     a.label("imm_total_a"); a.bytes(_w(total_subs))
     a.db(0xA3).abs16("ticksleft")
     a.db(0xB8).bytes(_w(1)).db(0xA3).abs16("sampctr")
-    a.db(0xB0, 0x36).db(0xE6, _PIT_CMD)              # ch0 mode 3
-    a.db(0xB8)                                       # mov ax, divider
-    a.label("imm_div"); a.bytes(_w(divider))
-    a.db(0xE6, _PIT_CH0).db(0x88, 0xE0).db(0xE6, _PIT_CH0)
+    if dac:                                          # the DSP paces everything:
+        _emit_sb_dac_start(a, sb_port, divider)      # DMA + rate + block IRQs
+    else:                                            # PIT-paced: program ch0
+        a.db(0xB0, 0x36).db(0xE6, _PIT_CMD)          # ch0 mode 3
+        a.db(0xB8)                                   # mov ax, divider
+        a.label("imm_div"); a.bytes(_w(divider))
+        a.db(0xE6, _PIT_CH0).db(0x88, 0xE0).db(0xE6, _PIT_CH0)
     a.db(0xFB)                                        # sti
     # ---- foreground: a live scope redraws; static/none just wait for a key -----
     if vis and not static:
@@ -2774,7 +2904,9 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         # starves the timer and skips) -- but only poll the BIOS keyboard ~20x/sec.
         # At Fs the hlt wakes thousands of times/sec; calling int 0x16 on every one
         # is ~10% of a 4.77 MHz CPU, which we'd rather leave to the audio.
-        kb_n = max(1, min(65535, round(_PIT_HZ / divider / 20)))
+        # (The DAC engine only wakes ~65x/sec -- 18.2 Hz BIOS tick + a block
+        # IRQ every ~21 ms -- so it polls on every few wakes.)
+        kb_n = 3 if dac else max(1, min(65535, round(_PIT_HZ / divider / 20)))
         a.label("wait")
         a.db(0xF4)                                   # hlt
         a.db(0xFF, 0x0E).abs16("kbctr").db(0x75).rel8("wait")   # dec[kbctr]; jnz wait
@@ -2786,27 +2918,33 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     if sb:                                            # SoundBlaster speaker off (cmd 0xD3)
         if fm:
             _emit_opl_keyoff(a)                       # silence the FM channels
+        if dac:
+            _emit_sb_dac_stop(a, sb_port)             # DMA + PIC + vectors back
         a.db(0xBA).bytes(_w(sb_port + 0x0C))
         _emit_sb_write(a, 0xD3)
     else:
         a.db(0xA0).abs16("old61").db(0xE6, _SPEAKER) # restore port 0x61
-    a.db(0xB0, 0x36).db(0xE6, _PIT_CMD)              # ch0 mode 3
-    a.db(0x30, 0xC0).db(0xE6, _PIT_CH0).db(0xE6, _PIT_CH0)   # divisor 0 (65536) = 18.2 Hz
-    a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # es=0
-    a.db(0xA1).abs16("old_off").db(0x26, 0xA3, 0x20, 0x00)
-    a.db(0xA1).abs16("old_seg").db(0x26, 0xA3, 0x22, 0x00)
+    if not dac:
+        a.db(0xB0, 0x36).db(0xE6, _PIT_CMD)          # ch0 mode 3
+        a.db(0x30, 0xC0).db(0xE6, _PIT_CH0).db(0xE6, _PIT_CH0)   # div 0 = 18.2 Hz
+        a.db(0x31, 0xC0).db(0x8E, 0xC0)              # es=0
+        a.db(0xA1).abs16("old_off").db(0x26, 0xA3, 0x20, 0x00)
+        a.db(0xA1).abs16("old_seg").db(0x26, 0xA3, 0x22, 0x00)
     a.db(0xFB)                                        # sti
     if vis:
         a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)        # mov ax,0x0003; int 0x10 (clear/restore text)
     a.label("exit21")                                # RCPLAY retargets this exit
     a.db(0xB8, 0x00, 0x4C).db(0xCD, 0x21)            # exit to DOS
-    # ---- isr: one audio sample (+ a sub-tick's note changes when due) ----------
+    # ---- isr: the audio interrupt --------------------------------------------
+    # DAC: the SB block IRQ renders _SB_BLOCK samples per interrupt (its own
+    # complete body). Everything else: one sample per PIT tick, below.
     a.label("isr")
-    a.db(0x50, 0x53, 0x51, 0x52, 0x56)               # push ax,bx,cx,dx,si (ds already = cs)
-    if sb and not fm:
-        _emit_sb_synth_out(a, sb_port, fm, real_scope)   # volume-mixed 8-bit -> SB DAC
-    elif sb and fm:
-        pass                                          # OPL2 holds every voice
+    if dac:
+        _emit_sb_block_isr(a, sb_port, total_subs, real_scope)
+    else:
+        a.db(0x50, 0x53, 0x51, 0x52, 0x56)           # push ax,bx,cx,dx,si
+    if dac or (sb and fm):
+        pass                                          # (fm: OPL2 holds every voice)
     elif wave_table:
         _emit_spk_wave_synth(a, mcs)                 # PWM waveform modeling
     else:
@@ -2847,85 +2985,86 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
             a.db(0xA0).abs16("base61").db(0xE6, _SPEAKER)                  # gate low; out
         else:
             a.db(0xA0).abs16("base61").db(0x08, 0xD0).db(0xE6, _SPEAKER)   # al=base|dl(bit1); out
-    # timing: every samps_per_sub samples, apply the next sub-tick
-    a.db(0xFF, 0x0E).abs16("sampctr")                # dec word[sampctr]
-    if fm:
-        # the OPL writes make the event body too far for a short jump, so the
-        # (rare) branch to the EOI goes near; the plain builds keep the tight
-        # 2-byte form on what is the hot path for every sample
-        a.db(0x74, 0x03).db(0xE9).rel16("isr_eoi")   # jz +3 ; jmp near eoi
-    else:
-        a.db(0x75).rel8("isr_eoi")                   # jnz eoi (fast path skips di)
-    a.db(0x57)                                        # push di (the event path uses it)
-    a.db(0xA1).abs16("sampsub").db(0xA3).abs16("sampctr")   # reload sampctr
-    a.db(0x83, 0x3E).abs16("ticksleft").db(0x00)     # cmp word[ticksleft],0
-    a.db(0x75).rel8("sp_apply")                      # jne apply
-    a.db(0xC7, 0x06).abs16("ticksleft")              # rewind (auto-repeat)
-    a.label("imm_total_b"); a.bytes(_w(total_subs))
-    a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")
-    a.label("sp_apply")
-    a.db(0x8B, 0x36).abs16("streamptr")              # si=[streamptr]
-    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb (nchanges); cl=al; ch=0
-    if fm:                                           # body too long for a short jump
-        a.db(0xE3, 0x03).db(0xE9).rel16("sp_evl")    # jcxz +3 ; jmp near evl
-        a.db(0xE9).rel16("sp_noev")                  # (cx==0) jmp near noev
-    else:
-        a.db(0xE3).rel8("sp_noev")                   # jcxz noev
-    a.label("sp_evl")
-    a.db(0xAC)                                        # lodsb (voice | level<<4)
-    a.db(0x88, 0xC2)                                 # mov dl,al (keep the packed byte)
-    a.db(0x24, 0x0F).db(0x30, 0xE4)                  # and al,0x0F (voice); xor ah,ah
-    a.db(0x89, 0xC7)                                 # mov di,ax (voice: byte index)
-    a.db(0x89, 0xC3).db(0x01, 0xDB)                 # mov bx,ax; add bx,bx (voice*2: word)
-    if sb and wave_table:
-        # the note's volume level picks this voice's wavetable: base + level*256
-        a.db(0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA)   # shr dl,1 x4 -> level
-        a.db(0x88, 0xD6).db(0x30, 0xD2)              # mov dh,dl; xor dl,dl (dx=level*256)
-        a.db(0x81, 0xC2).abs16("wavetbl")            # add dx, wavetbl
-        a.db(0x89, 0x97).abs16("wptr")               # [wptr+bx] = dx
-    a.db(0xAD)                                        # lodsw (the note word)
-    if fm:
-        # FM build: EVERY voice is on the OPL2 -- voices 0..2 are melodic
-        # channels (the word is the packed note), voice 3 is percussion (the
-        # word is the 0xBD rhythm register). Nothing goes to the DAC, so there
-        # is no per-sample work at all.
-        a.db(0x83, 0xFF, _SPK4_TONES)                # cmp di, 3
-        a.db(0x73).rel8("sp_perc")                   # jae the rhythm voice
-        _emit_opl_event(a, "sp")
-        a.db(0xEB).rel8("sp_vz")                     # jmp on to the viz byte
-        a.label("sp_perc")
-        _emit_opl_rhythm(a)                          # write 0xBD = AL
-        a.db(0xEB).rel8("sp_vz")
-        a.label("sp_dac")
-    a.db(0x89, 0x87).abs16("inc")                    # [inc+bx]=ax
-    # NOTE: the accumulator is deliberately NOT reset on a change. Retunes are
-    # phase-continuous, which is inaudible for plain note changes but essential
-    # for the RCT effects streams: a slide/vibrato retunes EVERY sub-tick, and
-    # a phase reset each time was a 60-120 Hz buzz. Matches the foreground,
-    # Tandy, and 1-voice engines, which all retune continuously by nature.
-    if fm:
-        a.label("sp_vz")
-    a.db(0xAC).db(0x88, 0x85).abs16("viz")           # lodsb (viz); [viz+di]=al
-    a.db(0x08, 0xC0).db(0x74).rel8("sp_nostr")       # or al,al; jz (note-off, no strike)
-    a.db(0xC6, 0x85).abs16("strike").db(0x01)        # [strike+di]=1 (VU onset)
-    a.label("sp_nostr")
-    if fm:
-        # NOT loopnz: that also tests ZF, which the strike check above leaves
-        # SET on every note-off -- the loop then bailed out early and silently
-        # dropped the rest of the sub-tick's events (dropped note-ons = the
-        # "skipped notes"). Decrement and branch on CX alone.
-        a.db(0x49)                                   # dec cx
-        a.db(0x74, 0x03)                             # jz +3 (fall through to noev)
-        a.db(0xE9).rel16("sp_evl")                   # jmp near evl
-    else:
-        a.db(0xE2).rel8("sp_evl")                    # loop
-    a.label("sp_noev")
-    a.db(0x89, 0x36).abs16("streamptr")              # [streamptr]=si
-    a.db(0xFF, 0x0E).abs16("ticksleft")              # dec word[ticksleft]
-    a.db(0x5F)                                        # pop di
-    a.label("isr_eoi")
-    a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
-    a.db(0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)      # pop si,dx,cx,bx,ax; iret
+    if not dac:                                  # the per-sample tail
+        # timing: every samps_per_sub samples, apply the next sub-tick
+        a.db(0xFF, 0x0E).abs16("sampctr")                # dec word[sampctr]
+        if fm:
+            # the OPL writes make the event body too far for a short jump, so the
+            # (rare) branch to the EOI goes near; the plain builds keep the tight
+            # 2-byte form on what is the hot path for every sample
+            a.db(0x74, 0x03).db(0xE9).rel16("isr_eoi")   # jz +3 ; jmp near eoi
+        else:
+            a.db(0x75).rel8("isr_eoi")                   # jnz eoi (fast path skips di)
+        a.db(0x57)                                        # push di (the event path uses it)
+        a.db(0xA1).abs16("sampsub").db(0xA3).abs16("sampctr")   # reload sampctr
+        a.db(0x83, 0x3E).abs16("ticksleft").db(0x00)     # cmp word[ticksleft],0
+        a.db(0x75).rel8("sp_apply")                      # jne apply
+        a.db(0xC7, 0x06).abs16("ticksleft")              # rewind (auto-repeat)
+        a.label("imm_total_b"); a.bytes(_w(total_subs))
+        a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")
+        a.label("sp_apply")
+        a.db(0x8B, 0x36).abs16("streamptr")              # si=[streamptr]
+        a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb (nchanges); cl=al; ch=0
+        if fm:                                           # body too long for a short jump
+            a.db(0xE3, 0x03).db(0xE9).rel16("sp_evl")    # jcxz +3 ; jmp near evl
+            a.db(0xE9).rel16("sp_noev")                  # (cx==0) jmp near noev
+        else:
+            a.db(0xE3).rel8("sp_noev")                   # jcxz noev
+        a.label("sp_evl")
+        a.db(0xAC)                                        # lodsb (voice | level<<4)
+        a.db(0x88, 0xC2)                                 # mov dl,al (keep the packed byte)
+        a.db(0x24, 0x0F).db(0x30, 0xE4)                  # and al,0x0F (voice); xor ah,ah
+        a.db(0x89, 0xC7)                                 # mov di,ax (voice: byte index)
+        a.db(0x89, 0xC3).db(0x01, 0xDB)                 # mov bx,ax; add bx,bx (voice*2: word)
+        if sb and wave_table:
+            # the note's volume level picks this voice's wavetable: base + level*256
+            a.db(0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA)   # shr dl,1 x4 -> level
+            a.db(0x88, 0xD6).db(0x30, 0xD2)              # mov dh,dl; xor dl,dl (dx=level*256)
+            a.db(0x81, 0xC2).abs16("wavetbl")            # add dx, wavetbl
+            a.db(0x89, 0x97).abs16("wptr")               # [wptr+bx] = dx
+        a.db(0xAD)                                        # lodsw (the note word)
+        if fm:
+            # FM build: EVERY voice is on the OPL2 -- voices 0..2 are melodic
+            # channels (the word is the packed note), voice 3 is percussion (the
+            # word is the 0xBD rhythm register). Nothing goes to the DAC, so there
+            # is no per-sample work at all.
+            a.db(0x83, 0xFF, _SPK4_TONES)                # cmp di, 3
+            a.db(0x73).rel8("sp_perc")                   # jae the rhythm voice
+            _emit_opl_event(a, "sp")
+            a.db(0xEB).rel8("sp_vz")                     # jmp on to the viz byte
+            a.label("sp_perc")
+            _emit_opl_rhythm(a)                          # write 0xBD = AL
+            a.db(0xEB).rel8("sp_vz")
+            a.label("sp_dac")
+        a.db(0x89, 0x87).abs16("inc")                    # [inc+bx]=ax
+        # NOTE: the accumulator is deliberately NOT reset on a change. Retunes are
+        # phase-continuous, which is inaudible for plain note changes but essential
+        # for the RCT effects streams: a slide/vibrato retunes EVERY sub-tick, and
+        # a phase reset each time was a 60-120 Hz buzz. Matches the foreground,
+        # Tandy, and 1-voice engines, which all retune continuously by nature.
+        if fm:
+            a.label("sp_vz")
+        a.db(0xAC).db(0x88, 0x85).abs16("viz")           # lodsb (viz); [viz+di]=al
+        a.db(0x08, 0xC0).db(0x74).rel8("sp_nostr")       # or al,al; jz (note-off, no strike)
+        a.db(0xC6, 0x85).abs16("strike").db(0x01)        # [strike+di]=1 (VU onset)
+        a.label("sp_nostr")
+        if fm:
+            # NOT loopnz: that also tests ZF, which the strike check above leaves
+            # SET on every note-off -- the loop then bailed out early and silently
+            # dropped the rest of the sub-tick's events (dropped note-ons = the
+            # "skipped notes"). Decrement and branch on CX alone.
+            a.db(0x49)                                   # dec cx
+            a.db(0x74, 0x03)                             # jz +3 (fall through to noev)
+            a.db(0xE9).rel16("sp_evl")                   # jmp near evl
+        else:
+            a.db(0xE2).rel8("sp_evl")                    # loop
+        a.label("sp_noev")
+        a.db(0x89, 0x36).abs16("streamptr")              # [streamptr]=si
+        a.db(0xFF, 0x0E).abs16("ticksleft")              # dec word[ticksleft]
+        a.db(0x5F)                                        # pop di
+        a.label("isr_eoi")
+        a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
+        a.db(0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)      # pop si,dx,cx,bx,ax; iret
     if not static:                                   # the static poster needs no renderer
         _emit_scope_code(a, vis, real_scope)          # scope renderers (shared)
     # ---- variables + data ------------------------------------------------------
@@ -2944,6 +3083,20 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     a.label("viz"); a.db(0x00, 0x00, 0x00, 0x00)     # per-voice scope period (for the scopes)
     a.label("strike"); a.db(0x00, 0x00, 0x00, 0x00)  # per-voice note-on latch (VU)
     a.label("kbctr"); a.db(0x01, 0x00)               # countdown to the next keyboard poll
+    if dac:                                          # SB IRQ engine state
+        a.label("old5o"); a.db(0, 0)
+        a.label("old5s"); a.db(0, 0)
+        a.label("old7o"); a.db(0, 0)
+        a.label("old7s"); a.db(0, 0)
+        a.label("oldpic"); a.db(0)
+        a.label("fillbase"); a.db(0, 0)              # page-safe ring start
+        a.label("fillptr"); a.db(0, 0)               # next sample position
+        a.label("fillend"); a.db(0, 0)               # ring start + _SB_RING
+        if sbbuf_at is not None:
+            a.labels["sbbuf"] = sbbuf_at             # share another build's ring
+        else:
+            a.label("sbbuf")
+            a.bytes(bytes([0x80]) * _SB_BUFRES)      # DMA ring (starts silent)
     if real_scope:                                   # the real-output ring for the scope
         a.label("wavehead"); a.db(0x00)
         a.label("wavebuf"); a.bytes(bytes(256))

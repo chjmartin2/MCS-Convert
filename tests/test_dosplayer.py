@@ -274,14 +274,14 @@ def test_mcs_drive_uses_the_timer2_one_shot():
         D.build_com(song, "tandy", 0x80, mcs=True)
 
 
-def test_soundblaster_output_is_direct_dac():
-    # --sb outputs through the SoundBlaster DAC in DIRECT mode: DSP cmd 0x10 +
-    # the sample byte each timer tick, after ONE non-blocking busy check. The
-    # tiny-loop auto-init DMA ("Goldplay") variant was reverted: real ISA DMA
-    # fetches byte-by-byte, but emulators fetch DMA in mixer-sized chunks and
-    # replay the same few buffer bytes as a coarse buzz. Direct DAC has no DSP
-    # sample rate at all (the PIT is the only clock), so there is no rate to
-    # mismatch, and it needs no DMA/rate/block-size programming.
+def test_soundblaster_output_is_irq_driven_dma():
+    # --sb outputs through IRQ-driven double-buffered auto-init DMA -- the
+    # standard game architecture, correct on real ISA AND emulators: the DSP
+    # consumes a 2-block ring at its own clock and raises its IRQ per block;
+    # the handler renders the next block. Two rejected designs: a tiny 4-byte
+    # "Goldplay" loop (emulators fetch DMA in chunks -> a coarse buzz) and
+    # per-sample direct DAC cmd 0x10 (crushingly slow port I/O under
+    # emulation). The DSP is the ONLY audio clock: no PIT audio ISR at all.
     song = Song(title="t", source="t")
     for midi in (72, 64, 55):
         tr = Track(name="v")
@@ -289,12 +289,16 @@ def test_soundblaster_output_is_direct_dac():
         song.add_track(tr)
     sb = D.build_com(song, "4voice", 0x80, sb=True, mix_rate=16000)
     assert b"\xB0\xD1" in sb                           # DSP cmd 0xD1: speaker on
-    assert b"\xB0\x10\xEE\x88\xE0\xEE" in sb           # cmd 0x10 + the sample out
-    assert b"\xEC\xA8\x80" in sb                       # the busy check before it
-    assert b"\xB0\x1C\xEE" not in sb                   # no auto-init DMA start
-    assert b"\xB0\x40\xEE" not in sb                   # no DSP sample-rate cmd
-    assert b"\xB0\x48\xEE" not in sb                   # no DMA block size
-    assert b"\xBA\x0B\x00\xB0\x59\xEE" not in sb       # no 8237 programming
+    assert b"\xB0\x40\xEE" in sb                       # cmd 0x40: sample rate
+    assert b"\xB0\x48\xEE" in sb                       # cmd 0x48: block size
+    assert b"\xB0\x1C\xEE" in sb                       # cmd 0x1C: auto-init go
+    assert b"\xBA\x0B\x00\xB0\x59\xEE" in sb           # 8237 ch1 auto-init read
+    assert b"\xB0\xDA" in sb                           # cmd 0xDA: exit (teardown)
+    assert b"\xB0\x10\xEE\x88\xE0\xEE" not in sb       # NOT per-sample direct
+    # hooks + unmasks BOTH classic SB IRQs (5 and 7), and restores them
+    assert bytes([0x26, 0xC7, 0x06, 0x34, 0x00]) in sb   # int 0x0D vector
+    assert bytes([0x26, 0xC7, 0x06, 0x3C, 0x00]) in sb   # int 0x0F vector
+    assert b"\xE4\x21" in sb and b"\x24\x5F\xE6\x21" in sb   # PIC unmask 5+7
     assert b"\xB0\xD3" in sb                           # DSP cmd 0xD3: speaker off (teardown)
     assert b"\xBA\x26\x02" in sb                       # mov dx, 0x226 (base+6 reset port)
     assert b"\xE6\x61" not in sb                       # never touches the PC speaker port

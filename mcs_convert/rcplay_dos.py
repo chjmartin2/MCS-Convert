@@ -80,7 +80,7 @@ from .dosplayer import _Asm, _w
 _LOADER_SIZE = 0x1C00            # loader + browser + detection + file table, padded
 _CAL_THRESH = 6000               # PIT counts for 2048 iterations: above = XT-slow
 _MAX_FILES = 64                  # browser capacity (13 bytes each)
-_LIST_ROWS = 17                  # browser rows in the file box (rows 1..17)
+_LIST_ROWS = 19                  # browser rows in the file box (rows 1..19)
 
 #: (mode, vis, foreground, sb, fm) for each embedded build
 BUILDS = (("4voice", "", True, False, False),       # 0 FG
@@ -97,15 +97,18 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
 
 _BANK_OWNER = 8                  # SBDAC embeds the 4 KB wavetable bank...
 _SHARED_BANK = (9, 10)           # ...SBFM + SBDACV reference it (label only)
+_SHARED_BUF = (10,)              # SBDACV also shares SBDAC's 1 KB DMA ring
 
 
 def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
                     org: int, stream_at: int, capture: dict,
-                    bank_at: Optional[int] = None) -> bytes:
+                    bank_at: Optional[int] = None,
+                    buf_at: Optional[int] = None) -> bytes:
     """One engine body at `org` reading the shared heap; label map captured.
     `bank_at`: SB builds need the volume-scaled wavetable bank; only the
     _BANK_OWNER build embeds the 4 KB of tables -- the others pass the owner's
-    `wavetbl` address here and just reference it."""
+    `wavetbl` address here and just reference it. `buf_at` shares the owner's
+    DMA ring the same way (only one DAC body ever runs at a time)."""
     real = _Asm.resolve
 
     def grab(self):
@@ -124,7 +127,8 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
             return D._assemble_spk4(100, 160, 1, b"", vis,
                                     D._draw_skip_for(vis, None), sb=sb,
                                     wave_table=bank, fm=fm, org=org,
-                                    stream_at=stream_at, wavetbl_at=bank_at)
+                                    stream_at=stream_at, wavetbl_at=bank_at,
+                                    sbbuf_at=buf_at)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
         return D._assemble(1193, 1, 1, sil_bytes, b"", vis,
@@ -140,9 +144,10 @@ def build_rcplay() -> bytes:
     retarget offsets that depend on them)."""
     sizes = []
     for i, (mode, vis, fg, sb, fm) in enumerate(BUILDS):
-        sizes.append(len(_assemble_build(mode, vis, fg, sb, fm, 0x100, 0, {},
-                                         bank_at=0 if i in _SHARED_BANK
-                                         else None)))
+        sizes.append(len(_assemble_build(
+            mode, vis, fg, sb, fm, 0x100, 0, {},
+            bank_at=0 if i in _SHARED_BANK else None,
+            buf_at=0 if i in _SHARED_BUF else None)))
     orgs, pos = [], 0x100 + _LOADER_SIZE
     for n in sizes:
         orgs.append(pos)
@@ -156,8 +161,9 @@ def build_rcplay() -> bytes:
     for i, ((mode, vis, fg, sb, fm), org) in enumerate(zip(BUILDS, orgs)):
         cap: dict = {}
         ba = labels[_BANK_OWNER]["wavetbl"] if i in _SHARED_BANK else None
+        bu = labels[_BANK_OWNER]["sbbuf"] if i in _SHARED_BUF else None
         bodies.append(_assemble_build(mode, vis, fg, sb, fm, org, heap, cap,
-                                      bank_at=ba))
+                                      bank_at=ba, buf_at=bu))
         labels.append(cap["labels"])
 
     # the foreground engine quits by NOPping its own back-jump; the browser
@@ -447,10 +453,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x75).rel8("gsd_t5")                        # on /V8 (+ VGA hardware)
     a.db(0x80, 0x3E).abs16("vid_t").db(0x04)
     a.db(0x72).rel8("gsd_t5")
-    _emit_patch_isr(a, labels[SBDACV], orgs[SBDACV])
+    _emit_patch_sbdac(a, labels[SBDACV], orgs[SBDACV])
     a.label("gsd_t5")
     _emit_patch_nodraw(a, labels[SBDAC])
-    _emit_patch_isr(a, labels[SBDAC], orgs[SBDAC])
+    _emit_patch_sbdac(a, labels[SBDAC], orgs[SBDAC])
     a.label("go_sbfm")
     _emit_patch_nodraw(a, labels[SBFM])
     _emit_patch_isr(a, labels[SBFM], orgs[SBFM])
@@ -465,7 +471,8 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     # ---- the browser ---------------------------------------------------------
     a.label("menu_entry")
     a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # text mode 3 (clears)
-    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)      # reset the mouse driver
+    a.db(0xB4, 0x01).db(0xB9, 0x00, 0x20).db(0xCD, 0x10)   # hide the blinking
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)      # cursor; mouse reset
     a.db(0x74).rel8("me_nm")                         # (engines change video
     a.db(0x31, 0xC0).db(0xCD, 0x33)                  # modes behind its back)
     a.label("me_nm")
@@ -749,14 +756,14 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.db(0xBF).bytes(_w((row * 80 + col) * 2)).db(0xB4, attr)
         a.db(0xE8).rel16("puts")
 
-    # ---- the browser: bordered two-column layout -----------------------------
+    # ---- the browser: bordered two-column layout (single-line box) -----------
     #   row 0     top border + title
-    #   rows 1-17 file box (left) | control panel (right of the col-39 bar):
+    #   rows 1-19 file box (left) | control panel (right of the col-39 bar):
     #             [ PLAY ] r2, [ SETTINGS ] r4, [ QUIT ] r6, then the
     #             clickable values TARGET r9 / ENGINE r11 / DISPLAY r13 /
     #             TNYPORT r15
-    #   row 18    separator titled SYSTEM
-    #   rows19-22 info panel, BLUE background = read-only (not clickable)
+    #   row 20    separator titled SYSTEM
+    #   rows21-22 info panel, BLUE background = read-only (not clickable)
     #   row 23    bottom border;  row 24 key hints
     a.label("draw_browser")
     a.db(0xE8).rel16("cls")
@@ -899,72 +906,73 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xBE).abs16("s_yes")
     a.db(0xC3)
 
-    # ---- the screen frame: borders + section bars (browser only) -------------
+    # ---- the screen frame: single-line borders + section bars (browser) ------
     a.label("draw_frame")
-    _puts_at(a, "s_btop", 0, 0, 0x07)                # ╔═..╦..═╗
-    _puts_at(a, "s_bsep", 18, 0, 0x07)               # ╠═..╩..═╣
-    _puts_at(a, "s_bbot", 23, 0, 0x07)               # ╚═....═╝
+    _puts_at(a, "s_btop", 0, 0, 0x07)                # ┌─..┬..─┐
+    _puts_at(a, "s_bsep", 20, 0, 0x07)               # ├─..┴..─┤
+    _puts_at(a, "s_bbot", 23, 0, 0x07)               # └─....─┘
     a.db(0xB8, 0x00, 0xB8).db(0x8E, 0xC0)            # es = 0xB800
-    a.db(0xB8, 0xBA, 0x07)                           # ax = ║ grey
+    a.db(0xB8, 0xB3, 0x07)                           # ax = │ grey
     a.db(0xBF).bytes(_w(160))                        # di = row 1, col 0
-    a.db(0xB9).bytes(_w(17))                         # rows 1..17
+    a.db(0xB9).bytes(_w(_LIST_ROWS))                 # content rows 1..19
     a.label("df_v1")
     a.db(0x26, 0x89, 0x05)                           # col 0
     a.db(0x26, 0x89, 0x45, 78)                       # col 39 (divider)
     a.db(0x26, 0x89, 0x85).bytes(_w(158))            # col 79
     a.db(0x81, 0xC7).bytes(_w(160))                  # next row
     a.db(0xE2).rel8("df_v1")
-    a.db(0xB9).bytes(_w(4))                          # info rows 19..22
+    a.db(0xBF).bytes(_w(21 * 160))                   # info rows 21..22
+    a.db(0xB9).bytes(_w(2))
     a.label("df_v2")
     a.db(0x26, 0x89, 0x05)
     a.db(0x26, 0x89, 0x85).bytes(_w(158))
     a.db(0x81, 0xC7).bytes(_w(160))
     a.db(0xE2).rel8("df_v2")
     _puts_at(a, "s_mtitle", 0, 3, 0x0F)              # titles over the borders
-    _puts_at(a, "s_msys", 18, 3, 0x0F)
+    _puts_at(a, "s_msys", 20, 3, 0x0F)
     a.db(0xC3)
 
-    # ---- the SYSTEM info panel (rows 19-22): BLUE background = read-only -----
+    # ---- the SYSTEM info panel (rows 21-22): BLUE background = read-only -----
     a.label("draw_caps")
     a.db(0xB8, 0x00, 0xB8).db(0x8E, 0xC0)            # es = 0xB800
-    a.db(0xBF).bytes(_w((19 * 80 + 1) * 2))          # blue fill cols 1..78
+    a.db(0xBF).bytes(_w((21 * 80 + 1) * 2))          # blue fill cols 1..78
     a.db(0xB8, 0x20, 0x17)                           # space, grey-on-blue
-    a.db(0xBB, 0x04, 0x00)                           # 4 rows
+    a.db(0xBB, 0x02, 0x00)                           # 2 rows
     a.label("dc_f")
     a.db(0xB9).bytes(_w(78)).db(0xF3, 0xAB)          # rep stosw
     a.db(0x83, 0xC7, 0x04)                           # skip the border cells
     a.db(0x4B).db(0x75).rel8("dc_f")                 # dec bx; jnz
-    _puts_at(a, "s_ccpu", 19, 2, 0x17)
+    _puts_at(a, "s_ccpu", 21, 2, 0x17)
     a.db(0xA0).abs16("cpu_t").db(0xE8).rel16("vstr_c")
-    _val(19, 6, 0x1F)
+    _val(21, 6, 0x1F)
     a.db(0xBE).abs16("b_mhz")
-    _val(19, 15, 0x1F)
-    _puts_at(a, "s_cvid", 19, 26, 0x17)
+    _val(21, 14, 0x1F)
+    _puts_at(a, "s_cvid", 21, 24, 0x17)
     a.db(0xA0).abs16("vid_t").db(0xE8).rel16("vstr_d")
-    _val(19, 32, 0x1F)
-    _puts_at(a, "s_cmou", 19, 40, 0x17)
+    _val(21, 28, 0x1F)
+    _puts_at(a, "s_cmou", 21, 34, 0x17)
     a.db(0xA0).abs16("mouse_hw").db(0xE8).rel16("ynstr")
-    _val(19, 46, 0x1F)
-    _puts_at(a, "s_csnd", 20, 2, 0x17)
+    _val(21, 40, 0x1F)
+    _puts_at(a, "s_e1", 21, 46, 0x1B)                # FGND spelled out
+    _puts_at(a, "s_csnd", 22, 2, 0x17)
     a.db(0xBE).abs16("s_cspk")
-    _val(20, 8, 0x1F)
-    _puts_at(a, "s_ctan", 20, 17, 0x17)              # shows the CONFIGURED port
+    _val(22, 6, 0x1F)
+    _puts_at(a, "s_ctan", 22, 11, 0x17)              # shows the CONFIGURED port
     a.db(0xA0).abs16("v_tport")                      # (write-only chip, no
-    a.db(0xE8).rel16("vstr_p")                       # probe); set it on the
-    _val(20, 23, 0x1F)                               # panel or in settings
-    _puts_at(a, "s_csb", 20, 29, 0x17)
+    a.db(0xE8).rel16("vstr_p")                       # probe); set it in the
+    _val(22, 17, 0x1F)                               # panel row or settings
+    _puts_at(a, "s_csb", 22, 23, 0x17)
     a.db(0xA0).abs16("sb_hw").db(0x08, 0xC0)         # version when present
     a.db(0x75).rel8("dc_sb")
     a.db(0xBE).abs16("s_no2")
     a.db(0xEB, 0x03)
     a.label("dc_sb")
     a.db(0xBE).abs16("b_sbver")
-    _val(20, 32, 0x1F)
-    _puts_at(a, "s_copl", 20, 41, 0x17)
+    _val(22, 26, 0x1F)
+    _puts_at(a, "s_copl", 22, 35, 0x17)
     a.db(0xA0).abs16("opl_hw").db(0xE8).rel16("ynstr")
-    _val(20, 46, 0x1F)
-    _puts_at(a, "s_e1", 21, 2, 0x17)                 # what the engines ARE
-    _puts_at(a, "s_e2", 22, 2, 0x17)
+    _val(22, 40, 0x1F)
+    _puts_at(a, "s_e2", 22, 46, 0x1B)                # ISR spelled out
     a.db(0xC3)
 
     # ---- OPL2 register write w/ bus-settle delays (al=reg, ah=val) -----------
@@ -1172,8 +1180,8 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.label(label)
         a.bytes(text.encode("cp437") + b"\x00")
 
-    strz("s_mtitle", " RCPLAY 1.2 - RCT player ")
-    strz("s_msys", " SYSTEM (info only) ")
+    strz("s_mtitle", " RCPLAY 1.2 - RetroComputerist ")
+    strz("s_msys", " SYSTEM ")
     strz("s_mark", "\x10")                            # CP437 ► pointer
     strz("s_keys", "\x18\x19 select  ENTER play  S settings  ESC quit  "
          "mouse: click twice = play")
@@ -1196,22 +1204,21 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_rv", "DISPLAY")
     strz("s_rp", "TNYPORT")
     strz("s_rhint", "right-click: settings")
-    strz("s_e1", "ENGINES: FGND = calibrated loop, any CPU, no display."
-         "  ISR = timer +")
-    strz("s_e2", "live displays, needs a fast CPU (AUTO measures and picks)")
-    a.label("s_btop")                                # ╔═..═╦═..═╗ + NUL
-    a.bytes(bytes([0xC9]) + bytes([0xCD]) * 38 + bytes([0xCB]) +
-            bytes([0xCD]) * 39 + bytes([0xBB]) + b"\x00")
-    a.label("s_bsep")                                # ╠═..═╩═..═╣
-    a.bytes(bytes([0xCC]) + bytes([0xCD]) * 38 + bytes([0xCA]) +
-            bytes([0xCD]) * 39 + bytes([0xB9]) + b"\x00")
-    a.label("s_bbot")                                # ╚═......═╝
-    a.bytes(bytes([0xC8]) + bytes([0xCD]) * 78 + bytes([0xBC]) + b"\x00")
+    strz("s_e1", "FGND = ForeGrouND engine")
+    strz("s_e2", "ISR = Interrupt Service Routine")
+    a.label("s_btop")                                # ┌─..─┬─..─┐ + NUL
+    a.bytes(bytes([0xDA]) + bytes([0xC4]) * 38 + bytes([0xC2]) +
+            bytes([0xC4]) * 39 + bytes([0xBF]) + b"\x00")
+    a.label("s_bsep")                                # ├─..─┴─..─┤
+    a.bytes(bytes([0xC3]) + bytes([0xC4]) * 38 + bytes([0xC1]) +
+            bytes([0xC4]) * 39 + bytes([0xB4]) + b"\x00")
+    a.label("s_bbot")                                # └─......─┘
+    a.bytes(bytes([0xC0]) + bytes([0xC4]) * 78 + bytes([0xD9]) + b"\x00")
     strz("s_ccpu", "CPU")
-    strz("s_cvid", "VIDEO")
+    strz("s_cvid", "VID")
     strz("s_cmou", "MOUSE")
-    strz("s_csnd", "SOUND")
-    strz("s_cspk", "PC-SPKR")
+    strz("s_csnd", "SND")
+    strz("s_cspk", "SPKR")
     strz("s_ctan", "TANDY")
     strz("s_csb", "SB")
     strz("s_copl", "OPL2")
@@ -1355,6 +1362,25 @@ def _emit_patch_isr(a: _Asm, lab: dict, entry: int) -> None:
     a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
     _patch(a, lab["sampsub"])
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)
+
+
+def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
+    """SB DAC: totals + samples/sub-tick + the DSP time constant computed
+    from the stream's divider (TC = 256 - round(div * 1e6/PIT), done as
+    256 - ((div*54924 + 0x8000) >> 16) -- exact over div 25..200). The DAC
+    engine has NO PIT divider: the DSP's own clock paces everything."""
+    _emit_patch_common(a, lab)
+    a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
+    _patch(a, lab["sampsub"])
+    a.db(0xA1).abs16("phdr", 2)                      # ax = divider
+    a.db(0xBB).bytes(_w(54924))                      # bx = round(1e6/PIT * 2^16)
+    a.db(0xF7, 0xE3)                                 # mul bx -> dx:ax
+    a.db(0x05, 0x00, 0x80)                           # add ax,0x8000 (round)
+    a.db(0x83, 0xD2, 0x00)                           # adc dx,0
+    a.db(0xB8, 0x00, 0x01)                           # ax = 256
+    a.db(0x29, 0xD0)                                 # al = time constant
+    a.db(0xA2).bytes(_w(lab["imm_sbtc"]))
+    a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # jmp engine
 
 
 def _emit_patch_nodraw(a: _Asm, lab: dict) -> None:
