@@ -251,9 +251,12 @@ def test_loader_arg_scan_decrements_cx_every_char():
     com = RP.build_rcplay()
     loader = com[:RP._LOADER_SIZE]
     # the scan region sits between the first jcxz-heavy parse and 'argsdone'
-    # (mov byte[di],0 = C6 05 00); check the pairing property there
+    # (mov byte[di],0 = C6 05 00); check the pairing property there. Anchor at
+    # the parse entry (mov si,0x81) -- a bare index(0xBF) can land on an
+    # address byte in the loader code that precedes the parser.
     end = loader.index(b"\xC6\x05\x00")
-    start = loader.index(b"\xBF")                     # mov di, fname (copyf setup)
+    psp = loader.index(b"\xBE\x81\x00")               # mov si,0x81: parse entry
+    start = loader.index(b"\xBF", psp)                # mov di, fname (copyf setup)
     region = loader[start:end]
     i = 0
     unpaired = 0

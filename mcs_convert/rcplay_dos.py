@@ -4,9 +4,11 @@ Two ways to run it:
 
     RCPLAY                     full-screen browser: lists the current
                                directory's *.RCT files, arrow keys + Enter to
-                               play, S opens the settings screen (target /
-                               engine / display), Esc quits. After a song you
-                               land back in the browser.
+                               play — or the MOUSE: click to select, click the
+                               selected row (or [ PLAY ]) to play, right-click
+                               toggles browser/settings, status-bar values
+                               cycle on click. S opens settings, Esc quits.
+                               After a song you land back in the browser.
 
     RCPLAY SONG.RCT [flags]    classic CLI: play one file and exit.
                                /T /1 /4  target (Tandy / 1-voice / 4-voice)
@@ -23,10 +25,23 @@ they live at fixed offsets and read the loaded stream. Every engine's DOS
 exit is retargeted at startup to a common `after_play`, which returns to the
 browser in menu mode (and exits in CLI mode).
 
-Scalability: with no /F or /X the loader times a calibration loop against PIT
-channel 0 — a slow (XT-class) CPU gets the calibrated FOREGROUND engine, a
-fast one gets the ISR engine with a live visualization. The VU display (/V6)
-works on EVERY target; text5/VGA apply to the 4-voice ISR engine.
+Hardware probe (once, at startup): CPU type (8088/86 via the stuck FLAGS
+bits, NEC V20/V30 via the AAD-immediate quirk, 286 vs 386+ via the IOPL/NT
+bits), CPU speed (a PIT-timed loop, shown as 8088-equivalent MHz), Tandy
+1000 (BIOS signature F000:C000=0x21), SoundBlaster DSP at 0x220 (reset
+handshake + version cmd 0xE1), OPL2/AdLib at 0x388 (the timer-overflow
+probe), video tier (int 10h 1A00 VGA > 12h EGA > equipment word CGA/TEXT,
+with the Tandy override), and an int 33h mouse driver. The browser shows it
+all on a capability panel, and AUTO target follows the song's hint filtered
+by what is actually present (an SB hint without a DSP falls back to the
+4-voice speaker; a Tandy machine with no better hint gets its native chip).
+An explicit flag or settings choice always wins. /V8 falls back to the text
+monitor when there is no VGA.
+
+Scalability: with no /F or /X the loader uses the startup calibration — a
+slow (XT-class) CPU gets the calibrated FOREGROUND engine, a fast one gets
+the ISR engine with a live visualization. The VU display (/V6) works on
+EVERY target; text5/VGA apply to the 4-voice ISR engine.
 
 Embedded engine builds:
     0  4voice foreground (no display — the XT path)
@@ -49,10 +64,10 @@ from typing import List, Optional, Tuple
 from . import dosplayer as D
 from .dosplayer import _Asm, _w
 
-_LOADER_SIZE = 0x1000            # loader + browser + file table, padded
+_LOADER_SIZE = 0x1800            # loader + browser + detection + file table, padded
 _CAL_THRESH = 6000               # PIT counts for 2048 iterations: above = XT-slow
 _MAX_FILES = 64                  # browser capacity (13 bytes each)
-_LIST_ROWS = 18                  # browser rows on screen
+_LIST_ROWS = 16                  # browser rows on screen (caps panel below)
 
 #: (mode, vis, foreground, sb, fm) for each embedded build
 BUILDS = (("4voice", "", True, False, False),       # 0 FG
@@ -204,6 +219,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.bytes(_w(((rel >> 8) & 0xFF) | 0x9000))
         a.db(0xC6, 0x06).bytes(_w(lab["exit21"] + 4)).db(0x90)
 
+    # ---- probe the hardware once (CPU, speed, Tandy, SB, OPL2, video, mouse);
+    # results feed the caps panel, the smart AUTO target, and the mouse UI ----
+    a.db(0xE8).rel16("detect_all")
+
     # ---- parse the command line (PSP: length at 0x80, text at 0x81) ---------
     a.db(0xBE, 0x81, 0x00)                           # mov si, 0x81
     a.db(0x8A, 0x0E, 0x80, 0x00).db(0x30, 0xED)      # mov cl,[0x80]; xor ch,ch
@@ -253,6 +272,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
 
     # ---- playfile: open + header + PERF + choose engine ----------------------
     a.label("playfile")
+    a.db(0xE8).rel16("mhide")                        # engines own the screen
     a.db(0xBA).abs16("fname").db(0xB8, 0x00, 0x3D).db(0xCD, 0x21)   # open r/o
     a.db(0x73, 0x03).db(0xE9).rel16("h_e_open")
     a.db(0xA3).abs16("handle")
@@ -274,6 +294,35 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _set_if_eq(a, 0x03, "p_target", 0x02)            # hint 1voice
     _set_if_eq(a, 0x05, "p_target", 0x04)            # hint sb   -> DAC
     _set_if_eq(a, 0x06, "p_target", 0x05)            # hint sbfm -> FM
+    # smart AUTO: filter the hint by the hardware actually present (an explicit
+    # /flag or settings choice skipped here entirely and is always honored)
+    a.db(0xA0).abs16("p_target")                     # tandy hint, no SN76489?
+    a.db(0x3C, 0x01).db(0x75).rel8("hf1")
+    a.db(0x80, 0x3E).abs16("tandy_hw").db(0x01)
+    a.db(0x74).rel8("hf1")
+    a.db(0xC6, 0x06).abs16("p_target").db(0x03)      # -> 4voice speaker
+    a.label("hf1")
+    a.db(0xA0).abs16("p_target")                     # SB DAC: needs DSP + VGA
+    a.db(0x3C, 0x04).db(0x75).rel8("hf2")            # (its scope is mode 13h)
+    a.db(0x80, 0x3E).abs16("sb_hw").db(0x01)
+    a.db(0x75).rel8("hf2d")
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)
+    a.db(0x73).rel8("hf2")
+    a.label("hf2d")
+    a.db(0xC6, 0x06).abs16("p_target").db(0x03)
+    a.label("hf2")
+    a.db(0xA0).abs16("p_target")                     # FM hint, no OPL2?
+    a.db(0x3C, 0x05).db(0x75).rel8("hf3")
+    a.db(0x80, 0x3E).abs16("opl_hw").db(0x01)
+    a.db(0x74).rel8("hf3")
+    a.db(0xC6, 0x06).abs16("p_target").db(0x03)
+    a.label("hf3")
+    a.db(0xA0).abs16("p_target")                     # no better hint on a Tandy
+    a.db(0x3C, 0x03).db(0x75).rel8("hf4")            # machine: its native chip
+    a.db(0x80, 0x3E).abs16("tandy_hw").db(0x01)
+    a.db(0x75).rel8("hf4")
+    a.db(0xC6, 0x06).abs16("p_target").db(0x01)
+    a.label("hf4")
     a.label("wantperf")
     # the PERF id to search for: the SB DAC (4) eats the 4voice stream (3),
     # the FM engine (5) has its own stream id (4)
@@ -333,7 +382,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _je_far(a, "go_fg")
     a.db(0x3C, 0x02)
     _je_far(a, "go_isr")
-    _emit_calibrate(a)                               # AX = PIT counts elapsed
+    a.db(0xA1).abs16("cal_val")                      # AX = startup calibration
     a.db(0x3D).bytes(_w(_CAL_THRESH))
     a.db(0x76, 0x03)                                 # jbe +3 (fast -> ISR)
     a.db(0xE9).rel16("go_fg")                        # slow CPU -> foreground
@@ -357,7 +406,11 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("go_isr")                                # /V8 vga, /V6 vu, else text5
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x08)
-    _je_far(a, "go_vga")
+    a.db(0x75).rel8("gi_n8")                         # not a VGA request
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)         # VGA hardware present?
+    a.db(0x72).rel8("gi_n8")                         # no -> the text5 monitor
+    a.db(0xE9).rel16("go_vga")
+    a.label("gi_n8")
     a.db(0x3C, 0x06)
     _je_far(a, "go_vu4")
     _emit_patch_isr(a, labels[T5], orgs[T5])
@@ -380,6 +433,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     # ---- the browser ---------------------------------------------------------
     a.label("menu_entry")
     a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # text mode 3 (clears)
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)      # reset the mouse driver
+    a.db(0x74).rel8("me_nm")                         # (engines change video
+    a.db(0x31, 0xC0).db(0xCD, 0x33)                  # modes behind its back)
+    a.label("me_nm")
     a.db(0xC7, 0x06).abs16("fcount").bytes(_w(0))
     a.db(0x1E, 0x07)                                 # push ds; pop es (movsb)
     a.db(0xBA).abs16("patstr")                       # dx = "*.RCT"
@@ -406,9 +463,69 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA1).abs16("fcount").db(0x48)              # sel = fcount-1
     a.db(0xA3).abs16("sel")
     a.label("browser")
-    a.db(0xE8).rel16("draw_browser")
+    a.db(0xE8).rel16("mhide")                        # redraws under a driver
+    a.db(0xE8).rel16("draw_browser")                 # cursor leave droppings
+    a.db(0xE8).rel16("mshow")
+    # ---- wait loop: keyboard OR mouse (int 33h AX=5 press counters miss no
+    # clicks regardless of the ~18 Hz hlt poll; CX/DX = position AT the press)
     a.label("b_key")
-    a.db(0x30, 0xE4).db(0xCD, 0x16)                  # int 16h: wait key
+    a.db(0xF4)                                       # hlt (wake on any IRQ)
+    a.db(0xB4, 0x01).db(0xCD, 0x16)                  # key waiting?
+    a.db(0x74, 0x03).db(0xE9).rel16("b_haskey")      # jz over jmp
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)
+    a.db(0x74).rel8("b_key")                         # no mouse -> keep waiting
+    a.db(0xB8, 0x05, 0x00).db(0x31, 0xDB).db(0xCD, 0x33)   # left presses since
+    a.db(0x09, 0xDB)                                 # last poll (BX = count)
+    a.db(0x75).rel8("b_lclick")
+    a.db(0xB8, 0x05, 0x00).db(0xBB, 0x01, 0x00).db(0xCD, 0x33)   # right presses
+    a.db(0x09, 0xDB)
+    a.db(0x74).rel8("b_key")
+    a.db(0xE9).rel16("settings")                     # right-click -> settings
+    a.label("b_lclick")                              # text cell = pixel/8
+    a.db(0xD1, 0xE9).db(0xD1, 0xE9).db(0xD1, 0xE9)   # shr cx,1 x3 (column)
+    a.db(0xD1, 0xEA).db(0xD1, 0xEA).db(0xD1, 0xEA)   # shr dx,1 x3 (row)
+    # file list rows 2..17: click selects; click the selected row = play
+    a.db(0x83, 0xFA, 0x02).db(0x72).rel8("bc_1")     # row < 2?
+    a.db(0x83, 0xFA, 0x02 + _LIST_ROWS - 1).db(0x77).rel8("bc_1")
+    a.db(0xA1).abs16("top").db(0x01, 0xD0)           # ax = top + row
+    a.db(0x83, 0xE8, 0x02)                           # ... - 2 = file index
+    a.db(0x3B, 0x06).abs16("fcount")
+    a.db(0x73).rel8("bc_k")                          # past the end: ignore
+    a.db(0x3B, 0x06).abs16("sel")
+    _je_far(a, "b_play")                             # already selected -> play
+    a.db(0xA3).abs16("sel")
+    a.db(0xE9).rel16("browser")                      # select + redraw
+    a.label("bc_1")                                  # button row 22
+    a.db(0x83, 0xFA, 22).db(0x75).rel8("bc_2")
+    a.db(0x83, 0xF9, 2).db(0x72).rel8("bc_k")        # [ PLAY ] cols 2..9
+    a.db(0x83, 0xF9, 9).db(0x77).rel8("bc_1a")
+    a.db(0xE9).rel16("b_play")
+    a.label("bc_1a")
+    a.db(0x83, 0xF9, 13).db(0x72).rel8("bc_k")       # [ SETTINGS ] 13..24
+    a.db(0x83, 0xF9, 24).db(0x77).rel8("bc_1b")
+    a.db(0xE9).rel16("settings")
+    a.label("bc_1b")
+    a.db(0x83, 0xF9, 28).db(0x72).rel8("bc_k")       # [ QUIT ] 28..35
+    a.db(0x83, 0xF9, 35).db(0x77).rel8("bc_k")
+    a.db(0xE9).rel16("b_quit")
+    a.label("bc_2")                                  # status row 24: click a
+    a.db(0x83, 0xFA, 24).db(0x75).rel8("bc_k")       # value to cycle it
+    a.db(0x83, 0xF9, 16).db(0x77).rel8("bc_2a")      # TARGET zone 0..16
+    a.db(0xE8).rel16("cyc_t")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_2a")
+    a.db(0x83, 0xF9, 31).db(0x77).rel8("bc_2b")      # ENGINE zone ..31
+    a.db(0xE8).rel16("cyc_e")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_2b")
+    a.db(0x83, 0xF9, 47).db(0x77).rel8("bc_k")       # DISPLAY zone ..47
+    a.db(0xE8).rel16("cyc_v")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_k")
+    a.db(0xE9).rel16("b_key")
+    # ---- keyboard: consume + dispatch (unchanged keys) -----------------------
+    a.label("b_haskey")
+    a.db(0x30, 0xE4).db(0xCD, 0x16)                  # int 16h: read the key
     a.db(0x3C, 0x1B)                                 # Esc?
     _je_far(a, "b_quit")
     a.db(0x3C, 0x0D)                                 # Enter?
@@ -419,20 +536,20 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _je_far(a, "b_down")
     a.db(0x24, 0xDF).db(0x3C, ord("S"))              # S -> settings
     _je_far(a, "settings")
-    a.db(0xEB).rel8("b_key")
+    a.db(0xE9).rel16("b_key")
     a.label("b_up")
     a.db(0xA1).abs16("sel").db(0x09, 0xC0)           # ax=sel; or ax,ax
     a.db(0x74).rel8("b_up0")
     a.db(0x48).db(0xA3).abs16("sel")                 # sel--
     a.label("b_up0")
-    a.db(0xEB).rel8("browser")
+    a.db(0xE9).rel16("browser")
     a.label("b_down")
     a.db(0xA1).abs16("sel").db(0x40)                 # ax=sel+1
     a.db(0x3B, 0x06).abs16("fcount")
     a.db(0x73).rel8("b_dn0")                         # already at the end
     a.db(0xA3).abs16("sel")
     a.label("b_dn0")
-    a.db(0xEB).rel8("browser")
+    a.db(0xE9).rel16("browser")
     a.label("b_play")
     a.db(0xA0).abs16("sel")                          # al = sel (< 64)
     a.db(0xB3, 13).db(0xF6, 0xE3)                    # * 13
@@ -443,30 +560,22 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xB9, 13, 0x00).db(0xF3, 0xA4)              # copy the name
     a.db(0xE9).rel16("playfile")
     a.label("b_quit")
+    a.db(0xE8).rel16("mhide")
     a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # leave a clean screen
     a.db(0xB8, 0x00, 0x4C).db(0xCD, 0x21)
 
-    # ---- the settings screen -------------------------------------------------
-    a.label("settings")
-    a.db(0xE8).rel16("draw_settings")
-    a.label("s_key")
-    a.db(0x30, 0xE4).db(0xCD, 0x16)
-    a.db(0x3C, 0x1B)                                 # Esc -> browser
-    _je_far(a, "browser")
-    a.db(0x24, 0xDF)
-    a.db(0x3C, ord("T")).db(0x75).rel8("s_e")
+    # ---- option cyclers (keys, clicks, and the status bar all share these) ---
+    a.label("cyc_t")
     a.db(0xA0).abs16("v_target").db(0xFE, 0xC0)      # target: 0..5 cycle
     a.db(0x3C, 0x06).db(0x72, 0x02).db(0xB0, 0x00)   # wrap past OPL-FM
     a.db(0xA2).abs16("v_target")
-    a.db(0xEB).rel8("settings_j")
-    a.label("s_e")
-    a.db(0x3C, ord("E")).db(0x75).rel8("s_v")
+    a.db(0xC3)
+    a.label("cyc_e")
     a.db(0xA0).abs16("v_force").db(0xFE, 0xC0)       # engine: 0..2 cycle
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)
     a.db(0xA2).abs16("v_force")
-    a.db(0xEB).rel8("settings_j")
-    a.label("s_v")
-    a.db(0x3C, ord("V")).db(0x75).rel8("s_key_j")    # display: 0->5->6->8->0
+    a.db(0xC3)
+    a.label("cyc_v")                                 # display: 0->5->6->8->0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
     a.db(0x3C, 0x05).db(0x74).rel8("sv6")
@@ -477,10 +586,61 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("sv8"); a.db(0xB0, 0x08)
     a.label("svd")
     a.db(0xA2).abs16("v_viz")
+    a.db(0xC3)
+
+    # ---- the settings screen -------------------------------------------------
+    a.label("settings")
+    a.db(0xE8).rel16("mhide")
+    a.db(0xE8).rel16("draw_settings")
+    a.db(0xE8).rel16("mshow")
+    a.label("s_key")
+    a.db(0xF4)                                       # hlt
+    a.db(0xB4, 0x01).db(0xCD, 0x16)                  # key waiting?
+    a.db(0x74, 0x03).db(0xE9).rel16("s_haskey")
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)
+    a.db(0x74).rel8("s_key")
+    a.db(0xB8, 0x05, 0x00).db(0x31, 0xDB).db(0xCD, 0x33)   # left presses
+    a.db(0x09, 0xDB)
+    a.db(0x75).rel8("s_click")
+    a.db(0xB8, 0x05, 0x00).db(0xBB, 0x01, 0x00).db(0xCD, 0x33)   # right presses
+    a.db(0x09, 0xDB)
+    a.db(0x74).rel8("s_key")
+    a.db(0xE9).rel16("browser")                      # right-click -> back
+    a.label("s_click")
+    a.db(0xD1, 0xEA).db(0xD1, 0xEA).db(0xD1, 0xEA)   # shr dx,1 x3 (row)
+    a.db(0x83, 0xFA, 4).db(0x75).rel8("sc_1")        # row 4: target
+    a.db(0xE8).rel16("cyc_t")
+    a.db(0xE9).rel16("settings")
+    a.label("sc_1")
+    a.db(0x83, 0xFA, 6).db(0x75).rel8("sc_2")        # row 6: engine
+    a.db(0xE8).rel16("cyc_e")
+    a.db(0xE9).rel16("settings")
+    a.label("sc_2")
+    a.db(0x83, 0xFA, 8).db(0x75).rel8("sc_3")        # row 8: display
+    a.db(0xE8).rel16("cyc_v")
+    a.db(0xE9).rel16("settings")
+    a.label("sc_3")
+    a.db(0x83, 0xFA, 17).db(0x75).rel8("s_key_j")    # row 17: back
+    a.db(0xE9).rel16("browser")
+    a.label("s_haskey")
+    a.db(0x30, 0xE4).db(0xCD, 0x16)
+    a.db(0x3C, 0x1B)                                 # Esc -> browser
+    _je_far(a, "browser")
+    a.db(0x24, 0xDF)
+    a.db(0x3C, ord("T")).db(0x75).rel8("s_e")
+    a.db(0xE8).rel16("cyc_t")
+    a.db(0xEB).rel8("settings_j")
+    a.label("s_e")
+    a.db(0x3C, ord("E")).db(0x75).rel8("s_v")
+    a.db(0xE8).rel16("cyc_e")
+    a.db(0xEB).rel8("settings_j")
+    a.label("s_v")
+    a.db(0x3C, ord("V")).db(0x75).rel8("s_key_j")
+    a.db(0xE8).rel16("cyc_v")
     a.label("settings_j")
     a.db(0xE9).rel16("settings")
     a.label("s_key_j")
-    a.db(0xEB).rel8("s_key")
+    a.db(0xE9).rel16("s_key")
 
     a.label("m_none")
     a.db(0xBA).abs16("m_nofiles").db(0xB4, 0x09).db(0xCD, 0x21)
@@ -542,8 +702,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("draw_browser")
     a.db(0xE8).rel16("cls")
     _puts_at(a, "s_title", 0, 2, 0x0F)
-    _puts_at(a, "s_keys", 22, 2, 0x08)
+    _puts_at(a, "s_bplay", 22, 2, 0x0F)              # clickable buttons
+    _puts_at(a, "s_bset", 22, 13, 0x0F)
+    _puts_at(a, "s_bquit", 22, 28, 0x0F)
+    _puts_at(a, "s_keys", 23, 2, 0x08)
     _puts_at(a, "s_stat", 24, 2, 0x08)
+    a.db(0xE8).rel16("draw_caps")
     a.db(0xE8).rel16("draw_status")
     # scroll window: top <= sel <= top+LIST_ROWS-1
     a.db(0xA1).abs16("sel")
@@ -615,6 +779,246 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("vstr_v")
     a.db(0xBF).bytes(_w((8 * 80 + 18) * 2)).db(0xB4, 0x0E)
     a.db(0xE8).rel16("puts")
+    a.db(0xE8).rel16("draw_caps")
+    a.db(0xC3)
+
+    # ---- mouse cursor helpers (no-ops without a driver) ----------------------
+    a.label("mshow")
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)
+    a.db(0x74).rel8("ms_r")
+    a.db(0xB8, 0x01, 0x00).db(0xCD, 0x33)
+    a.label("ms_r")
+    a.db(0xC3)
+    a.label("mhide")
+    a.db(0x80, 0x3E).abs16("mouse_hw").db(0x00)
+    a.db(0x74).rel8("mh_r")
+    a.db(0xB8, 0x02, 0x00).db(0xCD, 0x33)
+    a.label("mh_r")
+    a.db(0xC3)
+
+    # ---- capability panel value lookups --------------------------------------
+    a.label("vstr_c")                                # al -> si (8-byte slots)
+    a.db(0xB4, 0x00).db(0xB2, 0x08).db(0xF6, 0xE2)
+    a.db(0x05).abs16("t_cpu").db(0x89, 0xC6)
+    a.db(0xC3)
+    a.label("vstr_d")                                # al -> si (6-byte slots)
+    a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
+    a.db(0x05).abs16("t_vid2").db(0x89, 0xC6)
+    a.db(0xC3)
+    a.label("ynstr")                                 # al flag -> si YES / --
+    a.db(0x08, 0xC0)
+    a.db(0x75).rel8("yn_1")
+    a.db(0xBE).abs16("s_no2")
+    a.db(0xC3)
+    a.label("yn_1")
+    a.db(0xBE).abs16("s_yes")
+    a.db(0xC3)
+
+    # ---- the capability panel (rows 19-20) -----------------------------------
+    def _val(row, col, attr=0x0E):                   # puts SI at (row, col)
+        a.db(0xBF).bytes(_w((row * 80 + col) * 2)).db(0xB4, attr)
+        a.db(0xE8).rel16("puts")
+
+    a.label("draw_caps")
+    _puts_at(a, "s_ccpu", 19, 2, 0x08)
+    a.db(0xA0).abs16("cpu_t").db(0xE8).rel16("vstr_c")
+    _val(19, 6)
+    a.db(0xBE).abs16("b_mhz")
+    _val(19, 15)
+    _puts_at(a, "s_cvid", 19, 26, 0x08)
+    a.db(0xA0).abs16("vid_t").db(0xE8).rel16("vstr_d")
+    _val(19, 33)
+    _puts_at(a, "s_cmou", 19, 41, 0x08)
+    a.db(0xA0).abs16("mouse_hw").db(0xE8).rel16("ynstr")
+    _val(19, 47)
+    _puts_at(a, "s_csnd", 20, 2, 0x08)
+    a.db(0xBE).abs16("s_cspk")
+    _val(20, 8)
+    _puts_at(a, "s_ctan", 20, 17, 0x08)
+    a.db(0xA0).abs16("tandy_hw").db(0xE8).rel16("ynstr")
+    _val(20, 23)
+    _puts_at(a, "s_csb", 20, 28, 0x08)
+    a.db(0xA0).abs16("sb_hw").db(0x08, 0xC0)         # version when present
+    a.db(0x75).rel8("dc_sb")
+    a.db(0xBE).abs16("s_no2")
+    a.db(0xEB, 0x03)
+    a.label("dc_sb")
+    a.db(0xBE).abs16("b_sbver")
+    _val(20, 31)
+    _puts_at(a, "s_copl", 20, 41, 0x08)
+    a.db(0xA0).abs16("opl_hw").db(0xE8).rel16("ynstr")
+    _val(20, 46)
+    a.db(0xC3)
+
+    # ---- OPL2 register write w/ bus-settle delays (al=reg, ah=val) -----------
+    a.label("oplw")
+    a.db(0x52)                                       # push dx
+    a.db(0xBA).bytes(_w(0x388)).db(0xEE)             # out 0x388, reg
+    for _ in range(6):
+        a.db(0xEC)                                   # ~3.3us settle
+    a.db(0x42).db(0x88, 0xE0).db(0xEE)               # inc dx; out 0x389, val
+    a.db(0x4A)                                       # dec dx
+    a.db(0xB9).bytes(_w(35))                         # ~23us settle
+    a.label("ow_d")
+    a.db(0xEC).db(0xE2).rel8("ow_d")
+    a.db(0x5A)                                       # pop dx
+    a.db(0xC3)
+
+    # ---- the startup hardware probe ------------------------------------------
+    a.label("detect_all")
+    # CPU type: FLAGS bits 12-15 stuck high = 8088/86 tier; then the AAD-
+    # immediate quirk splits Intel from NEC (V20/V30 ignore the operand);
+    # 286 real mode can't SET 12-15, a 386+ can.
+    a.db(0x9C)                                       # pushf (preserve)
+    a.db(0x9C).db(0x58)                              # pushf; pop ax
+    a.db(0x25).bytes(_w(0x0FFF))                     # clear 12-15...
+    a.db(0x50).db(0x9D)                              # push ax; popf
+    a.db(0x9C).db(0x58)                              # ...read back
+    a.db(0x25).bytes(_w(0xF000))
+    a.db(0x3D).bytes(_w(0xF000))
+    a.db(0x75).rel8("dt_n86")
+    a.db(0xB8, 0x02, 0x01)                           # ax = 0x0102
+    a.db(0xD5, 0x08)                                 # aad 8: Intel 0x0A, NEC 0x0C
+    a.db(0x3C, 0x0A)
+    a.db(0x74).rel8("dt_cd")                         # Intel -> cpu_t stays 0
+    a.db(0xC6, 0x06).abs16("cpu_t").db(0x01)         # V20/V30
+    a.db(0xEB).rel8("dt_cd")
+    a.label("dt_n86")
+    a.db(0xB8).bytes(_w(0x7000))                     # try setting NT|IOPL
+    a.db(0x50).db(0x9D)
+    a.db(0x9C).db(0x58)
+    a.db(0xA9).bytes(_w(0x7000))                     # test ax, 0x7000
+    a.db(0x75).rel8("dt_386")
+    a.db(0xC6, 0x06).abs16("cpu_t").db(0x02)         # 286
+    a.db(0xEB).rel8("dt_cd")
+    a.label("dt_386")
+    a.db(0xC6, 0x06).abs16("cpu_t").db(0x03)         # 386+
+    a.label("dt_cd")
+    a.db(0x9D)                                       # popf
+    # speed: PIT-timed loop -> cal_val (engine AUTO reads it) + the MHz label.
+    # 8088-equivalent MHz*10 = 715500/elapsed (calibrated: ~15000 ticks on a
+    # 4.77 MHz 8088); 32-bit dividend, elapsed clamped so the div can't fault.
+    _emit_calibrate(a)                               # AX = elapsed PIT ticks
+    a.db(0xA3).abs16("cal_val")
+    a.db(0x3D).bytes(_w(12)).db(0x73, 0x03)          # clamp: quotient <= 59625
+    a.db(0xB8).bytes(_w(12))
+    a.db(0x89, 0xC3)                                 # bx = elapsed
+    a.db(0xBA).bytes(_w(0x000A)).db(0xB8).bytes(_w(0xEAEC))   # dx:ax = 715500
+    a.db(0xF7, 0xF3)                                 # div bx -> ax = MHz*10
+    a.db(0x3D).bytes(_w(999)).db(0x76, 0x03)         # display cap 99.9
+    a.db(0xB8).bytes(_w(999))
+    a.db(0x31, 0xD2).db(0xBB).bytes(_w(10)).db(0xF7, 0xF3)    # /10: dx=frac
+    a.db(0x80, 0xC2, 0x30).db(0x88, 0x16).abs16("b_mhz", 3)   # '.d'
+    a.db(0x31, 0xD2).db(0xF7, 0xF3)                  # /10: dx=ones, ax=tens
+    a.db(0x80, 0xC2, 0x30).db(0x88, 0x16).abs16("b_mhz", 1)
+    a.db(0x04, 0x30)                                 # tens: '0'+n, blank if 0
+    a.db(0x3C, 0x30).db(0x75, 0x02).db(0xB0, 0x20)
+    a.db(0xA2).abs16("b_mhz")
+    # Tandy 1000: BIOS signature byte F000:C000 = 0x21 (+ PC model byte FF)
+    a.db(0xB8).bytes(_w(0xF000)).db(0x8E, 0xC0)      # es = 0xF000
+    a.db(0x26, 0x80, 0x3E).bytes(_w(0xC000)).db(0x21)
+    a.db(0x75).rel8("dt_tn")
+    a.db(0x26, 0x80, 0x3E).bytes(_w(0xFFFE)).db(0xFF)
+    a.db(0x75).rel8("dt_tn")
+    a.db(0xC6, 0x06).abs16("tandy_hw").db(0x01)
+    a.label("dt_tn")
+    # video tier: VGA BIOS (1A00) > EGA (12h/10h) > equipment word CGA/MDA;
+    # a Tandy machine's CGA-tier video is its own thing (160x200x16)
+    a.db(0xB8).bytes(_w(0x1A00)).db(0xCD, 0x10)
+    a.db(0x3C, 0x1A).db(0x75).rel8("dt_v12")
+    a.db(0x80, 0xFB, 0x07).db(0x72, 0x02)            # bl >= 7: VGA/MCGA
+    a.db(0xB3, 0x07)                                 # (collapse to one tier)
+    a.db(0x80, 0xFB, 0x07).db(0x73).rel8("dt_vga")
+    a.db(0x80, 0xFB, 0x04).db(0x73).rel8("dt_ega")   # 4,5 = EGA
+    a.db(0x80, 0xFB, 0x02).db(0x74).rel8("dt_cga")   # 2 = CGA
+    a.db(0xEB).rel8("dt_vd")                         # MDA -> TEXT (0)
+    a.label("dt_v12")
+    a.db(0xB4, 0x12).db(0xB3, 0x10).db(0xCD, 0x10)   # EGA info call
+    a.db(0x80, 0xFB, 0x10).db(0x75).rel8("dt_ega")   # bl changed: EGA present
+    a.db(0xCD, 0x11)                                 # equipment word
+    a.db(0x24, 0x30).db(0x3C, 0x30)                  # video bits 11 = MDA
+    a.db(0x74).rel8("dt_vd")
+    a.label("dt_cga")
+    a.db(0xC6, 0x06).abs16("vid_t").db(0x01)
+    a.db(0xEB).rel8("dt_vd")
+    a.label("dt_ega")
+    a.db(0xC6, 0x06).abs16("vid_t").db(0x03)
+    a.db(0xEB).rel8("dt_vd")
+    a.label("dt_vga")
+    a.db(0xC6, 0x06).abs16("vid_t").db(0x04)
+    a.label("dt_vd")
+    a.db(0x80, 0x3E).abs16("tandy_hw").db(0x01)      # Tandy override (CGA tier)
+    a.db(0x75).rel8("dt_vt")
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x02)
+    a.db(0x73).rel8("dt_vt")
+    a.db(0xC6, 0x06).abs16("vid_t").db(0x02)
+    a.label("dt_vt")
+    # SoundBlaster DSP @0x220: reset -> 0xAA, then version (cmd 0xE1). Every
+    # poll is bounded, so a missing card just times out to "absent".
+    a.db(0xBA).bytes(_w(0x226)).db(0xB0, 0x01).db(0xEE)
+    a.db(0xB9).bytes(_w(200))
+    a.label("dt_s1"); a.db(0xE2).rel8("dt_s1")       # settle
+    a.db(0x30, 0xC0).db(0xEE)                        # release reset
+    a.db(0xBA).bytes(_w(0x22E)).db(0xB9).bytes(_w(1000))
+    a.label("dt_s2")
+    a.db(0xEC).db(0xA8, 0x80).db(0x75).rel8("dt_s3") # data available?
+    a.db(0xE2).rel8("dt_s2")
+    a.db(0xEB).rel8("dt_sn")                         # timeout: no DSP
+    a.label("dt_s3")
+    a.db(0xBA).bytes(_w(0x22A)).db(0xEC)             # read the ready byte
+    a.db(0x3C, 0xAA).db(0x75).rel8("dt_sn")
+    a.db(0xC6, 0x06).abs16("sb_hw").db(0x01)
+    a.db(0xBA).bytes(_w(0x22C)).db(0xB9).bytes(_w(1000))   # cmd 0xE1: version
+    a.label("dt_s4")
+    a.db(0xEC).db(0xA8, 0x80).db(0x74).rel8("dt_s5")
+    a.db(0xE2).rel8("dt_s4")
+    a.db(0xEB).rel8("dt_sn")
+    a.label("dt_s5")
+    a.db(0xB0, 0xE1).db(0xEE)
+    a.db(0xBA).bytes(_w(0x22E)).db(0xB9).bytes(_w(1000))
+    a.label("dt_s6")
+    a.db(0xEC).db(0xA8, 0x80).db(0x75).rel8("dt_s7")
+    a.db(0xE2).rel8("dt_s6")
+    a.db(0xEB).rel8("dt_sn")
+    a.label("dt_s7")
+    a.db(0xBA).bytes(_w(0x22A)).db(0xEC)             # major
+    a.db(0x04, 0x30).db(0xA2).abs16("b_sbver")
+    a.db(0xBA).bytes(_w(0x22E)).db(0xB9).bytes(_w(1000))
+    a.label("dt_s8")
+    a.db(0xEC).db(0xA8, 0x80).db(0x75).rel8("dt_s9")
+    a.db(0xE2).rel8("dt_s8")
+    a.db(0xEB).rel8("dt_sn")
+    a.label("dt_s9")
+    a.db(0xBA).bytes(_w(0x22A)).db(0xEC)             # minor: show its tens
+    a.db(0x30, 0xE4).db(0xB3, 0x0A).db(0xF6, 0xF3)   # digit (2.01 -> "2.0")
+    a.db(0x04, 0x30).db(0xA2).abs16("b_sbver", 2)
+    a.label("dt_sn")
+    # OPL2/AdLib @0x388: the classic timer-1 overflow probe
+    a.db(0xB0, 0x04).db(0xB4, 0x60).db(0xE8).rel16("oplw")   # mask timers
+    a.db(0xB0, 0x04).db(0xB4, 0x80).db(0xE8).rel16("oplw")   # reset IRQ
+    a.db(0xBA).bytes(_w(0x388)).db(0xEC)
+    a.db(0x24, 0xE0).db(0x88, 0xC3)                  # bl = status (expect 0)
+    a.db(0xB0, 0x02).db(0xB4, 0xFF).db(0xE8).rel16("oplw")   # timer1 = 0xFF
+    a.db(0xB0, 0x04).db(0xB4, 0x21).db(0xE8).rel16("oplw")   # start timer1
+    a.db(0xB9).bytes(_w(130))                        # wait >80us
+    a.label("dt_o1")
+    a.db(0xEC).db(0xE2).rel8("dt_o1")
+    a.db(0xEC).db(0x24, 0xE0).db(0x88, 0xC7)         # bh = status (expect C0)
+    a.db(0xB0, 0x04).db(0xB4, 0x60).db(0xE8).rel16("oplw")   # cleanup
+    a.db(0xB0, 0x04).db(0xB4, 0x80).db(0xE8).rel16("oplw")
+    a.db(0x08, 0xDB).db(0x75).rel8("dt_on")
+    a.db(0x80, 0xFF, 0xC0).db(0x75).rel8("dt_on")
+    a.db(0xC6, 0x06).abs16("opl_hw").db(0x01)
+    a.label("dt_on")
+    # mouse: a non-null int 33h vector AND a driver that answers reset
+    a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # es = 0
+    a.db(0x26, 0xA1).bytes(_w(0x00CC))               # int 33h vector
+    a.db(0x26, 0x0B, 0x06).bytes(_w(0x00CE))
+    a.db(0x74).rel8("dt_mn")
+    a.db(0x31, 0xC0).db(0xCD, 0x33)                  # mouse reset
+    a.db(0x40).db(0x75).rel8("dt_mn")                # AX must be 0xFFFF
+    a.db(0xC6, 0x06).abs16("mouse_hw").db(0x01)
+    a.label("dt_mn")
     a.db(0xC3)
 
     # ---- error handlers (menu mode: show, wait, back to the browser) ---------
@@ -644,19 +1048,43 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
         a.label(label)
         a.bytes(text.encode("cp437") + b"\x00")
 
-    strz("s_title", "RCPLAY 1.1 - RetroComputerist Tracker player")
+    strz("s_title", "RCPLAY 1.2 - RetroComputerist Tracker player")
     strz("s_mark", "\x10")                            # CP437 ► pointer
-    strz("s_keys", "\x18\x19 select   ENTER play   S settings   ESC quit")
+    strz("s_keys", "\x18\x19 select   ENTER play   S settings   ESC quit   "
+         "(or click; twice = play)")
     strz("s_stat", "TARGET .......   ENGINE .....   DISPLAY .....")
     strz("s_settitle", "RCPLAY SETTINGS")
     strz("s_lt", "T)  target  :")
     strz("s_le", "E)  engine  :")
     strz("s_lv", "V)  display :")
-    strz("s_n1", "target AUTO follows the song's own hint")
-    strz("s_n2", "engine applies to the 4-voice target: AUTO measures the CPU")
+    strz("s_n1", "target AUTO follows the song's hint, filtered by the")
+    strz("s_n2", "hardware detected below; engine AUTO measures the CPU")
     strz("s_n3", "display VU works on the speaker targets; SB-DAC has the")
     strz("s_n4", "real VGA oscilloscope, OPL-FM the text monitor")
-    strz("s_back", "T / E / V change   ESC back")
+    strz("s_back", "T / E / V or click a row   ESC / right-click back")
+    strz("s_bplay", "[ PLAY ]")
+    strz("s_bset", "[ SETTINGS ]")
+    strz("s_bquit", "[ QUIT ]")
+    strz("s_ccpu", "CPU")
+    strz("s_cvid", "VIDEO")
+    strz("s_cmou", "MOUSE")
+    strz("s_csnd", "SOUND")
+    strz("s_cspk", "PC-SPKR")
+    strz("s_ctan", "TANDY")
+    strz("s_csb", "SB")
+    strz("s_copl", "OPL2")
+    strz("s_yes", "YES")
+    strz("s_no2", "--")
+    a.label("b_mhz")
+    a.bytes(b"--.- MHZ\x00")                         # digits patched at startup
+    a.label("b_sbver")
+    a.bytes(b"0.0 @220\x00")                         # DSP version patched
+    a.label("t_cpu")                                 # 8-byte slots
+    for v in ("8088/86", "V20/V30", "80286", "386+"):
+        a.bytes(v.encode("ascii").ljust(7, b"\x20") + b"\x00")
+    a.label("t_vid2")                                # 6-byte slots
+    for v in ("TEXT", "CGA", "TANDY", "EGA", "VGA"):
+        a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
     a.label("patstr")
     a.bytes(b"*.RCT\x00")
     a.label("m_nofiles")
@@ -670,6 +1098,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
             a.bytes(v.encode("ascii").ljust(6, b"\x20") + b"\x00")
 
     a.label("handle"); a.db(0, 0)
+    a.label("cal_val"); a.db(0, 0)                   # startup PIT calibration
+    a.label("cpu_t"); a.db(0)                        # 0 8088/86 1 V20 2 286 3 386+
+    a.label("vid_t"); a.db(0)                        # 0 TEXT 1 CGA 2 TANDY 3 EGA 4 VGA
+    a.label("tandy_hw"); a.db(0)
+    a.label("sb_hw"); a.db(0)
+    a.label("opl_hw"); a.db(0)
+    a.label("mouse_hw"); a.db(0)
     a.label("menu_mode"); a.db(0)
     a.label("v_target"); a.db(0)                     # 0 auto / 1 tandy / 2 1v / 3 4v
     a.label("v_force"); a.db(0)                      # 0 auto / 1 fg / 2 isr
