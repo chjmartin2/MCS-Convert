@@ -82,7 +82,35 @@ def test_loader_patches_every_engine_immediate():
             assert {lab["imm_calM"], lab["imm_calref"]} <= stores
         elif mode == "4voice":
             assert lab["sampsub"] in stores
+        if mode == "tandy":                           # configured SN76489 port
+            assert lab["tport"] in stores
     assert entries == set(orgs)                       # a jump into every engine
+
+
+def test_tandy_port_is_remapped_not_probed():
+    # The SN76489 is write-only and lives on ISA clone cards (TNDY) at
+    # 0x1E0/0x2C0, not just on real Tandys at 0xC0 -- so the engines carry a
+    # LOGICAL 0xC0 in their streams and remap through a patchable `tport`
+    # word, and a .COM can be built for a clone card's port directly.
+    import struct
+    from mcs_convert.streams import build_com
+    s = R.RctSong(speed=4, tempo_byte0=0x80)
+    pat = R.RctPattern(rows=4)
+    pat.cell(0, 0).note = R.midi_to_note(69)
+    pat.cell(0, 0).inst = 1
+    s.patterns = {0: pat}
+    s.order = [0]
+    c0 = build_com(s, "tandy")
+    clone = build_com(s, "tandy", tandy_port=0x2C0)
+    assert len(c0) == len(clone)                      # same engine, one word
+    assert struct.pack("<H", 0x2C0) in clone
+    # the stream still says 0xC0 (logical): both builds' streams are identical
+    assert c0.count(b"\xC0") >= clone.count(b"\xC0") > 0
+    # RCPLAY's loader carries the port table for the settings cycle
+    com = RP.build_rcplay()
+    loader = com[:RP._LOADER_SIZE]
+    assert b"@C0" in loader and b"@1E0" in loader and b"@2C0" in loader
+    assert struct.pack("<H", 0x1E0) + struct.pack("<H", 0x2C0) in loader
 
 
 def test_saved_rct_carries_streams_rcplay_can_pick():

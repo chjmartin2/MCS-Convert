@@ -322,7 +322,8 @@ def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, byte
 def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
               text_scope: int = 0, scope: bool = False,
               foreground: bool = False, sb: bool = False,
-              sb_port: int = 0x220, sb_fm: bool = False, fps=None) -> bytes:
+              sb_port: int = 0x220, sb_fm: bool = False, fps=None,
+              tandy_port: int = 0xC0) -> bytes:
     """RctSong -> standalone .COM via the proven engines, at full effect
     fidelity (streams compiled straight from the flattened arrays)."""
     flat = flatten(song)
@@ -373,7 +374,7 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
         stream += sil_bytes
         total += 1
         com = D._assemble(_subtick_divider(tick_s), 1, total, sil_bytes, stream,
-                          vis, skip)
+                          vis, skip, tandy_port=tandy_port)
     else:
         raise ValueError(f"unknown .COM mode {mode!r}")
     if len(com) > 0xFF00:

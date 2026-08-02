@@ -28,15 +28,25 @@ browser in menu mode (and exits in CLI mode).
 Hardware probe (once, at startup): CPU type (8088/86 via the stuck FLAGS
 bits, NEC V20/V30 via the AAD-immediate quirk, 286 vs 386+ via the IOPL/NT
 bits), CPU speed (a PIT-timed loop, shown as 8088-equivalent MHz), Tandy
-1000 (BIOS signature F000:C000=0x21), SoundBlaster DSP at 0x220 (reset
-handshake + version cmd 0xE1), OPL2/AdLib at 0x388 (the timer-overflow
-probe), video tier (int 10h 1A00 VGA > 12h EGA > equipment word CGA/TEXT,
-with the Tandy override), and an int 33h mouse driver. The browser shows it
-all on a capability panel, and AUTO target follows the song's hint filtered
-by what is actually present (an SB hint without a DSP falls back to the
-4-voice speaker; a Tandy machine with no better hint gets its native chip).
-An explicit flag or settings choice always wins. /V8 falls back to the text
-monitor when there is no VGA.
+1000 machine (BIOS signature F000:C000=0x21), SoundBlaster DSP at 0x220
+(reset handshake + version cmd 0xE1), OPL2/AdLib at 0x388 (the
+timer-overflow probe), video tier (int 10h 1A00 VGA > 12h EGA > equipment
+word CGA/TEXT, with the Tandy override), and an int 33h mouse driver. The
+browser shows it all on a capability panel, and AUTO target follows the
+song's hint filtered by what is actually present (an SB hint without a DSP
+falls back to the 4-voice speaker; a Tandy machine with no better hint gets
+its native chip). An explicit flag or settings choice always wins. /V8
+falls back to the text monitor when there is no VGA.
+
+Tandy SOUND is deliberately not probed: the SN76489 is write-only, and it
+also lives on ISA clone cards (TNDY et al.) and DOSBox's tandy=on outside
+real Tandy machines — so a tandy hint always plays, and the machine check
+only UPGRADES a hint-less song on a real Tandy 1000. The settings screen's
+"tny port" (also clickable on the caps panel) picks the physical chip port:
+0xC0 (real Tandy/PCjr, DOSBox), or 0x1E0/0x2C0 for clone cards (0xC0 is
+the AT's second DMA controller, which is why the cards moved). The engines
+carry 0xC0 in their streams as the LOGICAL port; a patched `tport` word
+remaps it on the way out.
 
 Scalability: with no /F or /X the loader uses the startup calibration — a
 slow (XT-class) CPU gets the calibrated FOREGROUND engine, a fast one gets
@@ -295,13 +305,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _set_if_eq(a, 0x05, "p_target", 0x04)            # hint sb   -> DAC
     _set_if_eq(a, 0x06, "p_target", 0x05)            # hint sbfm -> FM
     # smart AUTO: filter the hint by the hardware actually present (an explicit
-    # /flag or settings choice skipped here entirely and is always honored)
-    a.db(0xA0).abs16("p_target")                     # tandy hint, no SN76489?
-    a.db(0x3C, 0x01).db(0x75).rel8("hf1")
-    a.db(0x80, 0x3E).abs16("tandy_hw").db(0x01)
-    a.db(0x74).rel8("hf1")
-    a.db(0xC6, 0x06).abs16("p_target").db(0x03)      # -> 4voice speaker
-    a.label("hf1")
+    # /flag or settings choice skipped here entirely and is always honored).
+    # NO tandy filter: the SN76489 is write-only — unprobeable — and lives on
+    # ISA clone cards too, so a tandy hint always plays (at the configured
+    # port); the machine check below only UPGRADES a real Tandy 1000.
     a.db(0xA0).abs16("p_target")                     # SB DAC: needs DSP + VGA
     a.db(0x3C, 0x04).db(0x75).rel8("hf2")            # (its scope is mode 13h)
     a.db(0x80, 0x3E).abs16("sb_hw").db(0x01)
@@ -391,8 +398,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("go_tandy")                              # VU display works here too
     a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
     _je_far(a, "go_tanvu")
+    _emit_patch_tport(a, labels[TAN])                # configured SN76489 port
     _emit_patch_pv(a, labels[TAN], orgs[TAN])
     a.label("go_tanvu")
+    _emit_patch_tport(a, labels[TANVU])
     _emit_patch_pv(a, labels[TANVU], orgs[TANVU])
     a.label("go_1voice")
     a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
@@ -495,7 +504,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _je_far(a, "b_play")                             # already selected -> play
     a.db(0xA3).abs16("sel")
     a.db(0xE9).rel16("browser")                      # select + redraw
-    a.label("bc_1")                                  # button row 22
+    a.label("bc_1")                                  # caps row 20: the TANDY
+    a.db(0x83, 0xFA, 20).db(0x75).rel8("bc_1x")      # port zone cycles on click
+    a.db(0x83, 0xF9, 17).db(0x72).rel8("bc_k")
+    a.db(0x83, 0xF9, 27).db(0x77).rel8("bc_k")
+    a.db(0xE8).rel16("cyc_p")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_1x")                                 # button row 22
     a.db(0x83, 0xFA, 22).db(0x75).rel8("bc_2")
     a.db(0x83, 0xF9, 2).db(0x72).rel8("bc_k")        # [ PLAY ] cols 2..9
     a.db(0x83, 0xF9, 9).db(0x77).rel8("bc_1a")
@@ -575,6 +590,11 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)
     a.db(0xA2).abs16("v_force")
     a.db(0xC3)
+    a.label("cyc_p")
+    a.db(0xA0).abs16("v_tport").db(0xFE, 0xC0)       # tandy port: 0..2 cycle
+    a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)   # (C0 / 1E0 / 2C0)
+    a.db(0xA2).abs16("v_tport")
+    a.db(0xC3)
     a.label("cyc_v")                                 # display: 0->5->6->8->0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
@@ -616,8 +636,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("cyc_e")
     a.db(0xE9).rel16("settings")
     a.label("sc_2")
-    a.db(0x83, 0xFA, 8).db(0x75).rel8("sc_3")        # row 8: display
+    a.db(0x83, 0xFA, 8).db(0x75).rel8("sc_2p")       # row 8: display
     a.db(0xE8).rel16("cyc_v")
+    a.db(0xE9).rel16("settings")
+    a.label("sc_2p")
+    a.db(0x83, 0xFA, 10).db(0x75).rel8("sc_3")       # row 10: tandy port
+    a.db(0xE8).rel16("cyc_p")
     a.db(0xE9).rel16("settings")
     a.label("sc_3")
     a.db(0x83, 0xFA, 17).db(0x75).rel8("s_key_j")    # row 17: back
@@ -635,8 +659,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("cyc_e")
     a.db(0xEB).rel8("settings_j")
     a.label("s_v")
-    a.db(0x3C, ord("V")).db(0x75).rel8("s_key_j")
+    a.db(0x3C, ord("V")).db(0x75).rel8("s_p")
     a.db(0xE8).rel16("cyc_v")
+    a.db(0xEB).rel8("settings_j")
+    a.label("s_p")
+    a.db(0x3C, ord("P")).db(0x75).rel8("s_key_j")
+    a.db(0xE8).rel16("cyc_p")
     a.label("settings_j")
     a.db(0xE9).rel16("settings")
     a.label("s_key_j")
@@ -761,10 +789,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _puts_at(a, "s_lt", 4, 4, 0x07)
     _puts_at(a, "s_le", 6, 4, 0x07)
     _puts_at(a, "s_lv", 8, 4, 0x07)
+    _puts_at(a, "s_lp", 10, 4, 0x07)
     _puts_at(a, "s_n1", 12, 4, 0x08)
     _puts_at(a, "s_n2", 13, 4, 0x08)
     _puts_at(a, "s_n3", 14, 4, 0x08)
     _puts_at(a, "s_n4", 15, 4, 0x08)
+    _puts_at(a, "s_n5", 16, 4, 0x08)
     _puts_at(a, "s_back", 17, 4, 0x08)
     a.db(0xA0).abs16("v_target")
     a.db(0xE8).rel16("vstr_t")
@@ -778,6 +808,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("viz_idx")
     a.db(0xE8).rel16("vstr_v")
     a.db(0xBF).bytes(_w((8 * 80 + 18) * 2)).db(0xB4, 0x0E)
+    a.db(0xE8).rel16("puts")
+    a.db(0xA0).abs16("v_tport")
+    a.db(0xE8).rel16("vstr_p")
+    a.db(0xBF).bytes(_w((10 * 80 + 18) * 2)).db(0xB4, 0x0E)
     a.db(0xE8).rel16("puts")
     a.db(0xE8).rel16("draw_caps")
     a.db(0xC3)
@@ -804,6 +838,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("vstr_d")                                # al -> si (6-byte slots)
     a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
     a.db(0x05).abs16("t_vid2").db(0x89, 0xC6)
+    a.db(0xC3)
+    a.label("vstr_p")                                # al -> si (tandy ports)
+    a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
+    a.db(0x05).abs16("t_tps").db(0x89, 0xC6)
     a.db(0xC3)
     a.label("ynstr")                                 # al flag -> si YES / --
     a.db(0x08, 0xC0)
@@ -834,9 +872,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _puts_at(a, "s_csnd", 20, 2, 0x08)
     a.db(0xBE).abs16("s_cspk")
     _val(20, 8)
-    _puts_at(a, "s_ctan", 20, 17, 0x08)
-    a.db(0xA0).abs16("tandy_hw").db(0xE8).rel16("ynstr")
-    _val(20, 23)
+    _puts_at(a, "s_ctan", 20, 17, 0x08)              # value = the CONFIGURED
+    a.db(0xA0).abs16("v_tport")                      # port (chip is write-only
+    a.db(0xE8).rel16("vstr_p")                       # -- can't be probed);
+    _val(20, 23)                                     # click it to cycle
     _puts_at(a, "s_csb", 20, 28, 0x08)
     a.db(0xA0).abs16("sb_hw").db(0x08, 0xC0)         # version when present
     a.db(0x75).rel8("dc_sb")
@@ -1057,10 +1096,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_lt", "T)  target  :")
     strz("s_le", "E)  engine  :")
     strz("s_lv", "V)  display :")
+    strz("s_lp", "P)  tny port:")
     strz("s_n1", "target AUTO follows the song's hint, filtered by the")
     strz("s_n2", "hardware detected below; engine AUTO measures the CPU")
     strz("s_n3", "display VU works on the speaker targets; SB-DAC has the")
-    strz("s_n4", "real VGA oscilloscope, OPL-FM the text monitor")
+    strz("s_n4", "real VGA oscilloscope, OPL-FM the text monitor. tny port:")
+    strz("s_n5", "C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards (write-only chip)")
     strz("s_back", "T / E / V or click a row   ESC / right-click back")
     strz("s_bplay", "[ PLAY ]")
     strz("s_bset", "[ SETTINGS ]")
@@ -1085,6 +1126,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("t_vid2")                                # 6-byte slots
     for v in ("TEXT", "CGA", "TANDY", "EGA", "VGA"):
         a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
+    a.label("t_tps")                                 # tandy port names (6-slot)
+    for v in ("@C0", "@1E0", "@2C0"):
+        a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
+    a.label("t_tprt")                                # ...and the port words
+    for port in (0x00C0, 0x01E0, 0x02C0):
+        a.bytes(_w(port))
     a.label("patstr")
     a.bytes(b"*.RCT\x00")
     a.label("m_nofiles")
@@ -1109,6 +1156,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("v_target"); a.db(0)                     # 0 auto / 1 tandy / 2 1v / 3 4v
     a.label("v_force"); a.db(0)                      # 0 auto / 1 fg / 2 isr
     a.label("v_viz"); a.db(0)                        # 0 default / 5 / 6 / 8
+    a.label("v_tport"); a.db(0)                      # 0 @C0 / 1 @1E0 / 2 @2C0
     a.label("p_target"); a.db(0)                     # per-play resolved target
     a.label("p_want"); a.db(0)                       # PERF id to search for
     a.label("sel"); a.db(0, 0)
@@ -1177,6 +1225,17 @@ def _emit_patch_common(a: _Asm, lab: dict) -> None:
     a.db(0xA1).abs16("phdr", 6)                      # ax = total sub-ticks
     _patch(a, lab["imm_total_a"])
     _patch(a, lab["imm_total_b"])
+
+
+def _emit_patch_tport(a: _Asm, lab: dict) -> None:
+    """Point the engine's SN76489 remap at the configured physical port
+    (t_tprt[v_tport]): 0xC0 real Tandy/PCjr, 0x1E0/0x2C0 ISA clone cards."""
+    a.db(0xA0).abs16("v_tport")                      # al = port index
+    a.db(0xB4, 0x00)                                 # ah = 0
+    a.db(0x01, 0xC0)                                 # ax *= 2 (word index)
+    a.db(0x89, 0xC6)                                 # si = ax
+    a.db(0x8B, 0x84).abs16("t_tprt")                 # ax = t_tprt[si]
+    a.db(0xA3).bytes(_w(lab["tport"]))               # engine's tport = ax
 
 
 def _emit_patch_pv(a: _Asm, lab: dict, entry: int) -> None:

@@ -109,7 +109,7 @@ def _cmd_convert(args) -> int:
                                      text_scope=text_scope, scope=args.scope,
                                      foreground=args.foreground, sb=args.sb,
                                      sb_port=args.sb_port, sb_fm=args.sb_fm,
-                                     fps=args.fps)
+                                     fps=args.fps, tandy_port=args.tandy_port)
             else:
                 from .dosplayer import build_com
                 data = build_com(song, target, byte0, scope=args.scope,
@@ -296,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--sb-port", dest="sb_port", type=lambda s: int(s, 0),
                         default=0x220, metavar="PORT",
                         help="SoundBlaster base I/O port (default 0x220)")
+    p_conv.add_argument("--tandy-port", dest="tandy_port",
+                        type=lambda s: int(s, 0), default=0xC0, metavar="PORT",
+                        help="SN76489 I/O port for --tandy .COMs: 0xC0 on a real "
+                             "Tandy/PCjr (default), 0x1E0 or 0x2C0 for ISA clone "
+                             "cards (TNDY etc.)")
     p_conv.add_argument("--sb-fm", dest="sb_fm", action="store_true",
                         help="with --sb: put the TONE voices on the SoundBlaster's "
                              "OPL2 FM synth (hardware-held notes, no per-sample "

@@ -2148,11 +2148,18 @@ def _emit_draw_wait(a: "_Asm", draw_skip: int) -> None:
 def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
               stream: bytes, vis: str = "", draw_skip: int = 1,
               wave: str = "square", org: int = 0x100,
-              stream_at: Optional[int] = None) -> bytes:
+              stream_at: Optional[int] = None,
+              tandy_port: int = _SN76489) -> bytes:
     """The engine: (optionally set a graphics/text video mode), install the timer
     ISR, run — waiting for a key or redrawing the scopes — then tear down.
     Followed by the silence record and per-sub-tick event stream. `vis` is "",
     "graphics" (mode 9) or "text" (mode 3).
+
+    `tandy_port`: streams carry 0xC0 as the LOGICAL SN76489 port; playrec
+    remaps it to this physical port at run time (`tport` word, patchable).
+    The chip is write-only — undetectable — and lives at 0xC0 only on a real
+    Tandy/PCjr; ISA clone cards (TNDY etc.) sit at 0x1E0/0x2C0 because 0xC0
+    is the AT's second DMA controller.
 
     `org`/`stream_at` support RCPLAY.COM's embedded-engine layout: the body is
     assembled at an arbitrary origin with the stream label pointed at a shared
@@ -2226,6 +2233,11 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xC6, 0x85).abs16("strike").db(0x01)        # mov byte[strike+di],1
     a.db(0xEB).rel8("pr_next")                       # jmp pr_next
     a.label("pr_hw")
+    a.db(0x80, 0xFA, _SN76489)                       # cmp dl,0xC0 (logical PSG)
+    a.db(0x75).rel8("pr_n61")                        # jne pr_n61
+    a.db(0x8B, 0x16).abs16("tport")                  # mov dx,[tport] (physical)
+    a.db(0xEB).rel8("pr_out")                        # jmp pr_out
+    a.label("pr_n61")
     a.db(0x80, 0xFA, _SPEAKER)                       # cmp dl,0x61
     a.db(0x75).rel8("pr_out")                        # jne pr_out
     a.db(0x88, 0xC4).db(0xE4, _SPEAKER).db(0x24, 0xFC).db(0x08, 0xE0)  # mov ah,al;in al,0x61;and al,0xFC;or al,ah
@@ -2263,6 +2275,7 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.label("old_seg"); a.db(0x00, 0x00)
     a.label("streamptr"); a.db(0x00, 0x00)
     a.label("ticksleft"); a.db(0x00, 0x00)
+    a.label("tport"); a.bytes(struct.pack("<H", tandy_port))   # physical PSG
     a.label("subcount"); a.db(subdiv & 0xFF)
     a.label("viz"); a.db(0x00, 0x00, 0x00, 0x00)     # per-channel scope periods
     a.label("strike"); a.db(0x00, 0x00, 0x00, 0x00)  # per-channel note-on latch (VU)
