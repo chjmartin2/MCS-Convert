@@ -17,6 +17,7 @@ four true tones.
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional, Tuple
 
 from . import dosplayer as D
@@ -104,35 +105,47 @@ def spk4_stream(flat: FlatSong, fs: float) -> Tuple[bytes, int]:
 
 # --- 1-voice PC speaker stream -----------------------------------------------
 
+#: the arpeggiator's target step -- ~62 Hz, the classic chiptune fusion rate.
+#: The arp runs on THIS fixed clock, decoupled from song tempo, so a slow
+#: ballad shimmers just like a fast tune (a 1-step-per-sub-tick arp went
+#: sluggish -- a triplet, not a chord -- whenever the sub-tick grew past ~20 ms).
+_ARP_STEP = 0.016
+_ARP_MAX_SUBDIV = 6              # cap the finer-grid factor (bounds stream size)
+
+
 def mono_stream(flat: FlatSong, arp: bool = True,
-                viz: bool = True) -> Tuple[bytes, int]:
-    """(stream, total_subs) of [count][port,val]* records for the beeper.
+                viz: bool = True) -> Tuple[bytes, int, float]:
+    """(stream, total_ticks, tick_seconds) of [count][port,val]* beeper records.
+
     With `arp` the one voice cycles every sounding tone (octave-up below
-    ~110 Hz); otherwise it takes the highest. Volume is ignored (1 bit)."""
+    ~110 Hz) on a FIXED ~62 Hz clock -- each musical sub-tick is subdivided into
+    N equal slots so the arp step stays ~16 ms regardless of tempo (N=1 when the
+    sub-tick is already that short, so fast songs are unchanged and note timing
+    is never made coarser -- slots align to sub-tick boundaries). Without `arp`
+    it takes the highest note at sub-tick resolution. Volume is ignored (1 bit).
+    The returned tick_seconds is the record period the caller must clock the
+    stream at (= sub-tick/N for the arp, = sub-tick otherwise)."""
     from .audio import octave_up_to_floor
     rows = _voice_rows(flat)
     noise = flat.channels[3].kind == "noise"
+    sub_s = flat.subtick_seconds
+    n_sub = max(1, min(_ARP_MAX_SUBDIV, math.ceil(sub_s / _ARP_STEP))) if arp else 1
+    tick_s = sub_s / n_sub
     out = bytearray()
     idx = 0
     prev_freq: Optional[float] = None
-    for row in rows:
-        sounding = [p for v, (p, vol, _o, _w) in enumerate(row)
-                    if p is not None and not (v == 3 and noise)]
+
+    def emit(pick: Optional[float]):
+        nonlocal prev_freq
         writes: List[Tuple[int, int]] = []
-        if not sounding:
+        if pick is None:
             if prev_freq is not None:
                 writes += D._spk_note_off()
                 if viz:
                     writes.append((D._VIZ_PORT, 0))
             prev_freq = None
         else:
-            if arp:
-                ups = sorted({octave_up_to_floor(round(p)) for p in sounding})
-                midi = float(ups[idx % len(ups)])
-                idx += 1
-            else:
-                midi = max(sounding)
-            freq = midi_to_freq(midi)
+            freq = midi_to_freq(pick)
             if prev_freq is None:
                 writes += D._spk_note_on(freq)
                 if viz:
@@ -144,8 +157,21 @@ def mono_stream(flat: FlatSong, arp: bool = True,
             prev_freq = freq
         out.append(len(writes))
         for port, val in writes:
-            out += bytes([port & 0xFF, val & 0xFF])
-    return bytes(out), flat.total_subs
+            out.extend((port & 0xFF, val & 0xFF))
+
+    for row in rows:
+        tone = [p for v, (p, vol, _o, _w) in enumerate(row)
+                if p is not None and not (v == 3 and noise)]
+        ups = sorted({octave_up_to_floor(round(p)) for p in tone}) if arp else None
+        for _slot in range(n_sub):                   # N arp slots per sub-tick
+            if not tone:
+                emit(None)
+            elif arp:
+                emit(float(ups[idx % len(ups)]))
+                idx += 1
+            else:
+                emit(float(max(tone)))
+    return bytes(out), flat.total_subs * n_sub, tick_s
 
 
 # --- SoundBlaster OPL2 FM stream ---------------------------------------------
@@ -272,12 +298,12 @@ def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, byte
             bytes([p, v]) for p, v in rec)            # a quiet state (like build_com)
 
     s4, t4 = spk4_stream(flat, fs)                    # (has its own all-off tail)
-    s1, t1 = mono_stream(flat, arp=True)
+    s1, t1, ts1 = mono_stream(flat, arp=True)         # arp on its own ~62 Hz clock
     st, tt = tandy_stream(flat)
     sf, tf = sbfm_stream(flat)                        # (all-off tail too)
     return {
         PERF_4VOICE: make_perf(PERF_4VOICE, div4, samps, t4, s4),
-        PERF_1VOICE: make_perf(PERF_1VOICE, sdiv, 1, t1 + 1,
+        PERF_1VOICE: make_perf(PERF_1VOICE, _subtick_divider(ts1), 1, t1 + 1,
                                s1 + _sil(D._spk_note_off())),
         PERF_TANDY: make_perf(PERF_TANDY, sdiv, 1, tt + 1,
                               st + _sil(D._tandy_silence())),
@@ -329,13 +355,16 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
         com = D._assemble_spk4(div, samps, total, stream, vis, skip, b"",
                                False, sb, sb_port, wave_table, scope_wave, False)
     elif mode in ("tandy", "1voice"):
-        stream, total = (tandy_stream(flat) if mode == "tandy"
-                         else mono_stream(flat, arp=True))
+        if mode == "tandy":
+            stream, total = tandy_stream(flat)
+            tick_s = subtick_s
+        else:                                         # arp on its own ~62 Hz clock
+            stream, total, tick_s = mono_stream(flat, arp=True)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
         stream += sil_bytes
         total += 1
-        com = D._assemble(_subtick_divider(subtick_s), 1, total, sil_bytes, stream,
+        com = D._assemble(_subtick_divider(tick_s), 1, total, sil_bytes, stream,
                           vis, skip)
     else:
         raise ValueError(f"unknown .COM mode {mode!r}")

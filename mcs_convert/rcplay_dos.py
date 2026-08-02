@@ -84,13 +84,13 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
                                        stream_at=stream_at)
         if mode == "4voice":
             # SB builds carry a square wavetable bank (the DAC's volume-scaled
-            # oscillator; the FM build only needs the label to exist). The DAC
-            # build's dummy divider is 26 (~45.9 kHz): the DSP TIME CONSTANT is
-            # baked from it at assembly, and the DSP consuming FASTER than the
-            # runtime-patched ISR rate is harmless (it re-reads the loop
-            # buffer), while slower would smear -- so bake it near the ceiling.
+            # oscillator; the FM build only needs the label to exist). The baked
+            # divider is a placeholder: the loader patches the SB DAC's PIT
+            # divider AND its DSP time constant from the stream's own header
+            # (_emit_patch_sbdac), so the DMA fetch rate always equals the synth
+            # rate regardless of what is baked here.
             bank = D._sb_wave_bank("square") if sb else b""
-            div = 26 if (sb and not fm) else 100
+            div = 100
             return D._assemble_spk4(div, 160, 1, b"", vis,
                                     D._draw_skip_for(vis, None), sb=sb,
                                     wave_table=bank, fm=fm, org=org,
@@ -366,7 +366,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("go_vu4")
     _emit_patch_isr(a, labels[VU4], orgs[VU4])
     a.label("go_sbdac")                              # SB DAC eats the 4voice stream
-    _emit_patch_isr(a, labels[SBDAC], orgs[SBDAC])
+    _emit_patch_sbdac(a, labels[SBDAC], orgs[SBDAC])
     a.label("go_sbfm")
     _emit_patch_isr(a, labels[SBFM], orgs[SBFM])
 
@@ -760,6 +760,28 @@ def _emit_patch_isr(a: _Asm, lab: dict, entry: int) -> None:
     a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
     _patch(a, lab["sampsub"])
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)
+
+
+def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
+    """SB DAC: the 4voice ISR patches PLUS the DSP time constant, so the DMA
+    fetch rate equals the synth (ISR) rate for THIS stream's divider. Freezing
+    the DAC rate while the ISR ran at the stream's own rate was the broken
+    output. TC = 256 - round(div * 1e6/PIT) = 256 - ((div*54924 + 0x8000) >> 16)
+    -- exact over every mix rate the tracker emits (div 25..200)."""
+    _emit_patch_common(a, lab)
+    a.db(0xA1).abs16("phdr", 2)                      # ax = divider
+    _patch(a, lab["imm_div"])
+    a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
+    _patch(a, lab["sampsub"])
+    a.db(0xA1).abs16("phdr", 2)                      # ax = divider again
+    a.db(0xBB).bytes(_w(54924))                      # bx = round(1e6/PIT * 2^16)
+    a.db(0xF7, 0xE3)                                 # mul bx -> dx:ax
+    a.db(0x05, 0x00, 0x80)                           # add ax,0x8000 (round)
+    a.db(0x83, 0xD2, 0x00)                           # adc dx,0  -> dx = div*1e6/PIT
+    a.db(0xB8, 0x00, 0x01)                           # ax = 256
+    a.db(0x29, 0xD0)                                 # sub ax,dx  (al = time constant)
+    a.db(0xA2).bytes(_w(lab["imm_sbtc"]))            # mov [imm_sbtc], al
+    a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # jmp engine
 
 
 def _emit_patch_fg(a: _Asm, lab: dict, entry: int) -> None:

@@ -65,7 +65,7 @@ def test_spk4_stream_slides_emit_one_small_record_per_subtick():
 
 def test_mono_stream_arps_and_retunes_cheaply():
     s = _rct(r0c0=_note(72), r0c1=_note(64), r0c2=_note(55))
-    stream, total = mono_stream(flatten(s), arp=True)
+    stream, total, _tick = mono_stream(flatten(s), arp=True)
     assert total == 16
     # first sub-tick: full note-on (mode 0x43 write); later steps retune only
     assert stream[1] == 0x43                          # PIT command port first

@@ -2486,7 +2486,15 @@ def _emit_sb_dma_start(a: "_Asm", sb_port: int, fs: float) -> None:
     # we leave masked and never service -- is rare), then start auto-init output
     a.db(0xBA).bytes(_w(sb_port + 0x0C))             # mov dx, base+0xC
     _emit_sb_write(a, 0x40)                          # set time constant
-    _emit_sb_write(a, _sb_time_constant(fs))
+    # the DAC's DMA fetch rate MUST track the ISR synth rate (fs); baking it and
+    # then running the ISR at a different rate smears/aliases the output. RCPLAY
+    # loads streams built for any mix rate, so it patches this byte at run time to
+    # the stream's own divider (imm_sbtc labels it); standalone .COMs bake the
+    # matching value here and never touch it.
+    _emit_sb_poll(a)
+    a.db(0xB0)                                        # mov al, <time constant>
+    a.label("imm_sbtc"); a.db(_sb_time_constant(fs))
+    a.db(0xEE)                                        # out dx, al
     _emit_sb_write(a, 0x48)                          # set DMA block size
     _emit_sb_write(a, 0xFE)                          # low  (0x7FFE = ~32k samples)
     _emit_sb_write(a, 0x7F)                          # high
