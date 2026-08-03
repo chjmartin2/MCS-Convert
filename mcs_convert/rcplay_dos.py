@@ -614,7 +614,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xD1, 0xEA).db(0xD1, 0xEA).db(0xD1, 0xEA)   # shr dx,1 x3 (row)
     # left of the divider = the file box; right = the control panel; the
     # SYSTEM info panel (rows 19+) matches nothing and is NOT clickable
-    a.db(0x83, 0xF9, 39).db(0x73).rel8("bc_r")       # col >= 39: right panel
+    a.db(0x83, 0xF9, 53).db(0x73).rel8("bc_r")       # col >= 53: right panel
     a.db(0x83, 0xFA, 0x01).db(0x72).rel8("bc_k")     # list rows 1..17: click
     a.db(0x83, 0xFA, _LIST_ROWS).db(0x77).rel8("bc_k")   # selects; click the
     a.db(0xA1).abs16("top").db(0x01, 0xD0)           # selected row = play
@@ -711,6 +711,8 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA2).abs16("v_target")
     a.db(0xC3)
     a.label("cyc_e")
+    a.db(0xE8).rel16("attr_ed").db(0x80, 0xFC, 0x08)   # unsupported target?
+    a.db(0x75, 0x01).db(0xC3)                        # grey -> no-op
     a.db(0xA0).abs16("v_force").db(0xFE, 0xC0)       # engine: 0..2 cycle
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)
     a.db(0x3C, 0x02).db(0x75).rel8("ce_k")           # landing on ISR?
@@ -721,11 +723,15 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA2).abs16("v_force")
     a.db(0xC3)
     a.label("cyc_p")
+    a.db(0xE8).rel16("attr_tp").db(0x80, 0xFC, 0x08)   # non-Tandy target?
+    a.db(0x75, 0x01).db(0xC3)                        # grey -> no-op
     a.db(0xA0).abs16("v_tport").db(0xFE, 0xC0)       # tandy port: 0..2 cycle
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)   # (C0 / 1E0 / 2C0)
     a.db(0xA2).abs16("v_tport")
     a.db(0xC3)
     a.label("cyc_r")
+    a.db(0xE8).rel16("attr_ed").db(0x80, 0xFC, 0x08)   # unsupported target?
+    a.db(0x75, 0x01).db(0xC3)                        # grey -> no-op
     a.db(0xA0).abs16("v_rate").db(0xFE, 0xC0)        # rate: AUTO/8/12/16/22/
     a.db(0x3C, 0x07).db(0x72, 0x02).db(0xB0, 0x00)   # 33/44K (33/44 push the
     a.db(0x3C, 0x05).db(0x72).rel8("cr_k")           # speaker's delta-sigma
@@ -843,15 +849,28 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("puts_d")
     a.db(0x5B).db(0xC3)                              # pop bx; ret
 
-    # value-string lookups: al = index -> si = table + al*7
-    for name, table in (("vstr_t", "t_tgt"), ("vstr_e", "t_eng"),
-                        ("vstr_v", "t_viz")):
+    # value-string lookups: al = index -> si = table + al*stride
+    for name, table, stride in (("vstr_t", "t_tgt", 10), ("vstr_e", "t_eng", 7),
+                                ("vstr_v", "t_viz", 10)):
         a.label(name)
         a.db(0xB4, 0x00)                             # ah = 0
-        a.db(0xB2, 0x07).db(0xF6, 0xE2)              # mov dl,7; mul dl
+        a.db(0xB2, stride).db(0xF6, 0xE2)            # mov dl,stride; mul dl
         a.db(0x05).abs16(table)                      # add ax, table
         a.db(0x89, 0xC6)                             # si = ax
         a.db(0xC3)
+    # ENGINE + RATE apply only to the 4voice and SB-DAC targets; TNYPORT only
+    # to Tandy. These return AH = bright (0x0E) when the current target
+    # supports the option, else grey (0x08) -- the value renders greyed and
+    # its click/cycle no-ops, so unsupported options read as disabled.
+    a.label("attr_ed")                               # engine/rate: spk4 or DAC
+    a.db(0xA0).abs16("v_target").db(0x3C, 0x03).db(0x74).rel8("ae_y")
+    a.db(0x3C, 0x04).db(0x74).rel8("ae_y")
+    a.db(0xB4, 0x08).db(0xC3)                        # grey
+    a.label("ae_y"); a.db(0xB4, 0x0E).db(0xC3)       # bright
+    a.label("attr_tp")                               # tandy port: Tandy target
+    a.db(0xA0).abs16("v_target").db(0x3C, 0x01).db(0x74).rel8("at_y")
+    a.db(0xB4, 0x08).db(0xC3)
+    a.label("at_y"); a.db(0xB4, 0x0E).db(0xC3)
     a.label("viz_idx")                               # al 0/5/6/8/9 -> 0..4
     a.db(0x3C, 0x05).db(0x74).rel8("vi1")
     a.db(0x3C, 0x06).db(0x74).rel8("vi2")
@@ -879,31 +898,35 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("draw_browser")
     a.db(0xE8).rel16("cls")
     a.db(0xE8).rel16("draw_frame")
-    _puts_at(a, "s_bplay", 2, 42, 0x0F)              # clickable buttons
-    _puts_at(a, "s_bset", 4, 42, 0x0F)
-    _puts_at(a, "s_bquit", 6, 42, 0x0F)
-    _puts_at(a, "s_rt", 9, 42, 0x08)                 # option rows: label +
-    _puts_at(a, "s_re", 11, 42, 0x08)                # clickable value
-    _puts_at(a, "s_rv", 13, 42, 0x08)
-    _puts_at(a, "s_rp", 15, 42, 0x08)
-    _puts_at(a, "s_rr", 17, 42, 0x08)
+    _puts_at(a, "s_bplay", 2, 55, 0x0F)              # clickable buttons
+    _puts_at(a, "s_bset", 4, 55, 0x0F)
+    _puts_at(a, "s_bquit", 6, 55, 0x0F)
+    _puts_at(a, "s_rt", 9, 54, 0x08)                 # option rows: label +
+    _puts_at(a, "s_re", 11, 54, 0x08)                # clickable value
+    _puts_at(a, "s_rv", 13, 54, 0x08)
+    _puts_at(a, "s_rp", 15, 54, 0x08)
+    _puts_at(a, "s_rr", 17, 54, 0x08)
+    def _valAH(row, col):                            # puts SI at (row,col), AH set
+        a.db(0xBF).bytes(_w((row * 80 + col) * 2))
+        a.db(0xE8).rel16("puts")
+
     a.db(0xA0).abs16("v_target")
     a.db(0xE8).rel16("vstr_t")
-    _val(9, 51, 0x0E)
-    a.db(0xA0).abs16("v_force")
-    a.db(0xE8).rel16("vstr_e")
-    _val(11, 51, 0x0E)
+    _val(9, 62, 0x0E)
+    a.db(0xA0).abs16("v_force")                      # ENGINE (grey if n/a)
+    a.db(0xE8).rel16("vstr_e").db(0xE8).rel16("attr_ed")
+    _valAH(11, 62)
     a.db(0xA0).abs16("v_viz")
     a.db(0xE8).rel16("viz_idx")
     a.db(0xE8).rel16("vstr_v")
-    _val(13, 51, 0x0E)
-    a.db(0xA0).abs16("v_tport")
-    a.db(0xE8).rel16("vstr_p")
-    _val(15, 51, 0x0E)
-    a.db(0xA0).abs16("v_rate")
-    a.db(0xE8).rel16("vstr_r")
-    _val(17, 51, 0x0E)
-    _puts_at(a, "s_rhint", 19, 42, 0x08)
+    _val(13, 62, 0x0E)
+    a.db(0xA0).abs16("v_tport")                      # TNYPORT (grey if n/a)
+    a.db(0xE8).rel16("vstr_p").db(0xE8).rel16("attr_tp")
+    _valAH(15, 62)
+    a.db(0xA0).abs16("v_rate")                       # RATE (grey if n/a)
+    a.db(0xE8).rel16("vstr_r").db(0xE8).rel16("attr_ed")
+    _valAH(17, 62)
+    _puts_at(a, "s_rhint", 19, 54, 0x08)
     _puts_at(a, "s_keys", 24, 1, 0x08)
     a.db(0xE8).rel16("draw_caps")
     # scroll window: top <= sel <= top+LIST_ROWS-1
@@ -970,22 +993,22 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("vstr_t")
     a.db(0xBF).bytes(_w((4 * 80 + 18) * 2)).db(0xB4, 0x0E)
     a.db(0xE8).rel16("puts")
-    a.db(0xA0).abs16("v_force")
-    a.db(0xE8).rel16("vstr_e")
-    a.db(0xBF).bytes(_w((6 * 80 + 18) * 2)).db(0xB4, 0x0E)
+    a.db(0xA0).abs16("v_force")                      # ENGINE (grey if n/a)
+    a.db(0xE8).rel16("vstr_e").db(0xE8).rel16("attr_ed")
+    a.db(0xBF).bytes(_w((6 * 80 + 18) * 2))
     a.db(0xE8).rel16("puts")
     a.db(0xA0).abs16("v_viz")
     a.db(0xE8).rel16("viz_idx")
     a.db(0xE8).rel16("vstr_v")
     a.db(0xBF).bytes(_w((8 * 80 + 18) * 2)).db(0xB4, 0x0E)
     a.db(0xE8).rel16("puts")
-    a.db(0xA0).abs16("v_tport")
-    a.db(0xE8).rel16("vstr_p")
-    a.db(0xBF).bytes(_w((10 * 80 + 18) * 2)).db(0xB4, 0x0E)
+    a.db(0xA0).abs16("v_tport")                      # TNYPORT (grey if n/a)
+    a.db(0xE8).rel16("vstr_p").db(0xE8).rel16("attr_tp")
+    a.db(0xBF).bytes(_w((10 * 80 + 18) * 2))
     a.db(0xE8).rel16("puts")
-    a.db(0xA0).abs16("v_rate")
-    a.db(0xE8).rel16("vstr_r")
-    a.db(0xBF).bytes(_w((12 * 80 + 18) * 2)).db(0xB4, 0x0E)
+    a.db(0xA0).abs16("v_rate")                       # RATE (grey if n/a)
+    a.db(0xE8).rel16("vstr_r").db(0xE8).rel16("attr_ed")
+    a.db(0xBF).bytes(_w((12 * 80 + 18) * 2))
     a.db(0xE8).rel16("puts")
     a.db(0xE8).rel16("draw_caps")
     a.db(0xC3)
@@ -1045,7 +1068,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xB9).bytes(_w(_LIST_ROWS))                 # content rows 1..19
     a.label("df_v1")
     a.db(0x26, 0x89, 0x05)                           # col 0
-    a.db(0x26, 0x89, 0x45, 78)                       # col 39 (divider)
+    a.db(0x26, 0x89, 0x45, 104)                      # col 52 (divider)
     a.db(0x26, 0x89, 0x85).bytes(_w(158))            # col 79
     a.db(0x81, 0xC7).bytes(_w(160))                  # next row
     a.db(0xE2).rel8("df_v1")
@@ -1406,11 +1429,11 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_e1", "FGND = ForeGrouND engine")
     strz("s_e2", "ISR = Interrupt Service Routine")
     a.label("s_btop")                                # ┌─..─┬─..─┐ + NUL
-    a.bytes(bytes([0xDA]) + bytes([0xC4]) * 38 + bytes([0xC2]) +
-            bytes([0xC4]) * 39 + bytes([0xBF]) + b"\x00")
+    a.bytes(bytes([0xDA]) + bytes([0xC4]) * 51 + bytes([0xC2]) +
+            bytes([0xC4]) * 26 + bytes([0xBF]) + b"\x00")
     a.label("s_bsep")                                # ├─..─┴─..─┤
-    a.bytes(bytes([0xC3]) + bytes([0xC4]) * 38 + bytes([0xC1]) +
-            bytes([0xC4]) * 39 + bytes([0xB4]) + b"\x00")
+    a.bytes(bytes([0xC3]) + bytes([0xC4]) * 51 + bytes([0xC1]) +
+            bytes([0xC4]) * 26 + bytes([0xB4]) + b"\x00")
     a.label("s_bbot")                                # └─......─┘
     a.bytes(bytes([0xC0]) + bytes([0xC4]) * 78 + bytes([0xD9]) + b"\x00")
     strz("s_ccpu", "CPU")
@@ -1454,13 +1477,14 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.bytes(b"*.RCT\x00")
     a.label("m_nofiles")
     a.bytes(b"no .RCT files in this directory\r\n$")
-    for label, vals in (("t_tgt", ("AUTO", "TANDY", "1VOICE", "4VOICE",
-                                   "SB-DAC", "OPL-FM")),
-                        ("t_eng", ("AUTO", "FGND", "ISR")),
-                        ("t_viz", ("DFLT", "TXT5", "VU", "VGA", "NONE"))):
+    for label, vals, wid in (
+            ("t_tgt", ("AUTO", "TANDY", "PC-SPK-1V", "PC-SPK-4V",
+                       "SB-DAC", "OPL-FM"), 9),
+            ("t_eng", ("AUTO", "FGND", "ISR"), 6),
+            ("t_viz", ("DEFAULT", "MLT-TEXT", "VU-METER", "VGA", "NONE"), 9)):
         a.label(label)
         for v in vals:
-            a.bytes(v.encode("ascii").ljust(6, b"\x20") + b"\x00")
+            a.bytes(v.encode("ascii").ljust(wid, b"\x20") + b"\x00")
 
     a.label("handle"); a.db(0, 0)
     a.label("cal_val"); a.db(0, 0)                   # startup PIT calibration
