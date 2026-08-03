@@ -797,6 +797,28 @@ class TrackerApp:
         waves = [i.waveform for i in self.song.instruments.values()]
         self._dos_win.set_wave(max(set(waves), key=waves.count)
                                if waves else "square")
+        # two styles need the song fed in, or they render their empty state:
+        # the static poster needs the whole song (set_song); MCS notation needs
+        # the decoded staff records (set_notation). Without this the DOS-replica
+        # menu showed a blank poster / "(no encoded song)".
+        step = self.song.subtick_seconds * 4.0        # seconds per 32nd tick
+        if style == "static poster":
+            from ..convert import rct_to_universal
+            self._dos_win.set_song(rct_to_universal(self.song), step)
+        elif style == "MCS notation":
+            from ..convert import rct_to_universal
+            from ..retrack import retrack
+            from ..mcs.encode import encode_song
+            from ..mcs import reader as R
+            try:
+                data = encode_song(retrack(rct_to_universal(self.song), "mcs"),
+                                   tempo_byte0=self.song.tempo_byte0, cap=True)
+                staves = R.split_staves(R.parse_records(data))
+                bar = _measure_ticks(R.parse_bytes(data).time_signature)
+                self._dos_win.set_notation(staves, bar, step)
+            except Exception as exc:                  # show the real cause
+                messagebox.showerror("MCS notation preview", str(exc),
+                                     parent=self.root)
 
     # ---- the always-on viz tick ----------------------------------------------
 
