@@ -1026,9 +1026,9 @@ def _emit_text_drawframe(a: "_Asm") -> None:
     a.db(0xC3)                                          # ret
 
 
-def _emit_text_blit(a: "_Asm") -> None:
+def _emit_text_blit(a: "_Asm", name: str = "blit") -> None:
     """Copy the 80x25 text back buffer to the video page at B800."""
-    a.label("blit")
+    a.label(name)
     a.db(0x1E)                                          # push ds
     a.db(0xA1).abs16("bufseg").db(0x8E, 0xD8)           # ds=bufseg
     a.db(0xB8, 0x00, 0xB8).db(0x8E, 0xC0)               # es=0xB800
@@ -1784,10 +1784,10 @@ def _emit_t5grid(a: "_Asm") -> None:
     a.db(0xC3)                                          # ret
 
 
-def _emit_text5_drawframe(a: "_Asm") -> None:
+def _emit_text5_drawframe(a: "_Asm", name: str = "drawframe") -> None:
     """The whole combined frame: clear, the 2x2 scope grid, the spectrum, the VU
     meters, then the one unified border grid."""
-    a.label("drawframe")
+    a.label(name)
     a.db(0xA1).abs16("bufseg").db(0x8E, 0xC0)           # es=bufseg
     a.db(0xB8, 0x20, 0x07).db(0x31, 0xFF)               # ax=0x0720; di=0
     a.db(0xB9, 0xD0, 0x07).db(0xF3, 0xAB)               # cx=2000; rep stosw (clear)
@@ -1949,9 +1949,9 @@ def _emit_vu_channel(a: "_Asm", ch: int, row: int) -> None:
     a.db(0xE8).rel16("vudraw")
 
 
-def _emit_vu_drawframe(a: "_Asm") -> None:
+def _emit_vu_drawframe(a: "_Asm", name: str = "drawframe") -> None:
     """Clear, draw the four labelled meters, then the border."""
-    a.label("drawframe")
+    a.label(name)
     a.db(0xA1).abs16("bufseg").db(0x8E, 0xC0)          # es=bufseg
     a.db(0xB8, 0x20, 0x07).db(0x31, 0xFF)              # ax=0x0720; di=0
     a.db(0xB9, 0xD0, 0x07).db(0xF3, 0xAB)              # cx=2000; rep stosw (clear)
@@ -2144,23 +2144,25 @@ def _emit_mouse_quit(a: "_Asm", dest: str, tag: str) -> None:
     a.label(skip)
 
 
-def _emit_viz_dispatch_fg(a: "_Asm") -> None:
-    """One-body foreground: call the CURRENT drawframe (via the viz_df pointer),
-    blit, then poll. The V key cycles the display LIVE -- the audio ISR keeps
-    running, so the switch is seamless. A mouse click or any other key stops.
-    Increment 1 cycles text5 <-> none (both text mode 3, so no video-mode
-    switch); the pointer + cur_viz machinery is what later displays plug into."""
-    # startup: honour the loaded initial display (cur_viz; 0 = text5, 1 = none)
-    a.db(0xA0).abs16("cur_viz").db(0x08, 0xC0)       # al = cur_viz; test
-    a.db(0x74).rel8("vd_loop")                       # 0 -> text5 (viz_df baked)
-    a.db(0xC7, 0x06).abs16("viz_df").abs16("noop_df")   # else start on none
-    a.db(0xE8).rel16("vd_clear")                     # blank the back buffer
+def _emit_viz_dispatch_fg(a: "_Asm", n: int) -> None:
+    """One-body foreground, TABLE-DRIVEN over `n` displays. Each display has an
+    `enter` routine in `viztab` (sets its video mode + back buffer + the
+    viz_df/viz_bl/viz_skip pointers); the loop calls the current drawframe and
+    blit through those pointers. The V key advances cur_viz and re-enters LIVE
+    -- the audio ISR keeps running, so the switch is seamless. A mouse click or
+    any other key stops."""
+    a.db(0xE8).rel16("vd_enter")                     # enter the initial display
     a.label("vd_loop")
     a.db(0xFF, 0x16).abs16("viz_df")                 # call [viz_df] (draw a frame)
+    # pace to the display's target frame rate (viz_skip vertical retraces);
+    # without it the loop redrew every retrace (~60 fps) -- scopes ran too fast
+    a.db(0x8B, 0x0E).abs16("viz_skip")               # cx = viz_skip
     a.db(0xBA, 0xDA, 0x03)                           # dx = 0x3DA (CRTC status)
+    a.label("vd_pace")
     a.label("vd_vs1"); a.db(0xEC).db(0xA8, 0x08).db(0x75).rel8("vd_vs1")
     a.label("vd_vs2"); a.db(0xEC).db(0xA8, 0x08).db(0x74).rel8("vd_vs2")
-    a.db(0xE8).rel16("blit")                         # back buffer -> screen
+    a.db(0xE2).rel8("vd_pace")                       # loop cx retraces
+    a.db(0xFF, 0x16).abs16("viz_bl")                 # call [viz_bl] (blit)
     _emit_mouse_quit(a, "vd_stop", "vd")             # a click stops
     a.db(0xB4, 0x01).db(0xCD, 0x16)                  # key waiting?
     a.db(0x74).rel8("vd_loop")                       # none -> keep drawing
@@ -2169,20 +2171,69 @@ def _emit_viz_dispatch_fg(a: "_Asm") -> None:
     a.db(0x74).rel8("vd_cyc")
     a.db(0xE9).rel16("vd_stop")                      # any other key stops
     a.label("vd_cyc")
-    a.db(0x80, 0x36).abs16("cur_viz").db(0x01)       # xor byte[cur_viz],1 (toggle)
-    a.db(0x74).rel8("vd_t5")                         # -> 0 = text5
-    a.db(0xC7, 0x06).abs16("viz_df").abs16("noop_df")   # -> 1 = none
-    a.db(0xE8).rel16("vd_clear")
+    a.db(0xFE, 0x06).abs16("cur_viz")                # inc byte[cur_viz]
+    a.db(0x80, 0x3E).abs16("cur_viz").db(n)          # cmp byte[cur_viz], n
+    a.db(0x72).rel8("vd_enter")                      # jb: wrapped index ok
+    a.db(0xC6, 0x06).abs16("cur_viz").db(0x00)       # else back to 0
+    a.label("vd_enter")                              # call viztab[cur_viz]
+    a.db(0xA0).abs16("cur_viz").db(0x30, 0xE4)       # al = cur_viz; ah = 0
+    a.db(0x89, 0xC3).db(0x01, 0xDB)                  # bx = ax; bx += bx (index*2)
+    a.db(0xFF, 0x97).abs16("viztab")                 # call [bx + viztab]
     a.db(0xE9).rel16("vd_loop")
-    a.label("vd_t5")
-    a.db(0xC7, 0x06).abs16("viz_df").abs16("drawframe")
-    a.db(0xE9).rel16("vd_loop")
-    a.label("vd_clear")                              # blank the back buffer (none)
-    a.db(0xA1).abs16("bufseg").db(0x8E, 0xC0)        # es = bufseg
-    a.db(0xB8, 0x20, 0x07).db(0x31, 0xFF)            # ax = blank cell; di = 0
-    a.db(0xB9, 0xD0, 0x07).db(0xF3, 0xAB)            # cx = 2000; rep stosw
-    a.db(0xC3)
     a.label("vd_stop")                               # (fall through to teardown)
+
+
+#: the drawframe entry label per combo display (unique so they coexist)
+_COMBO_DF = {"text5": "drawframe", "vu": "df_vu", "none": "noop_df"}
+
+
+def _emit_combo_code(a: "_Asm", vislist: list) -> None:
+    """Emit every dispatched display's renderer ONCE (shared text helpers not
+    duplicated), each drawframe under a unique entry label, plus the per-display
+    `enter` routines and the `viztab` pointer table. Increment 2 set: text5
+    (MLT-TEXT), vu, none -- all text mode 3, so they share tcell/textrow/blit."""
+    # text5 lays down the shared text primitives (tcell, textrow, blit) + its
+    # own drawframe ("drawframe") + its helpers/tables
+    _emit_scope_code(a, "text5")
+    if "vu" in vislist:                              # vu adds only its extras
+        _emit_t3frame(a)                             # (the box border text5 lacks)
+        _emit_vu_draw(a)                             # the meter subroutine
+        _emit_vu_drawframe(a, name="df_vu")
+    a.label("noop_df"); a.db(0xC3)                   # "none": draw nothing (ret)
+    # shared text enter: mode 3 + hide cursor + back buffer + clear + text blit
+    a.label("ent_txt")
+    a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # text mode 3
+    a.db(0xB4, 0x01).db(0xB9, 0x00, 0x20).db(0xCD, 0x10)   # hide cursor
+    a.db(0x8C, 0xC8).db(0x05, 0x00, 0x10).db(0xA3).abs16("bufseg")   # bufseg=cs+0x1000
+    a.db(0x8E, 0xC0)                                 # es = bufseg
+    a.db(0xB8, 0x20, 0x07).db(0x31, 0xFF).db(0xB9, 0xD0, 0x07).db(0xF3, 0xAB)   # clear
+    a.db(0xC7, 0x06).abs16("viz_bl").abs16("blit")   # text blit
+    a.db(0xC7, 0x06).abs16("viz_skip").bytes(_w(6))  # ~10 fps
+    a.db(0xC3)
+    for vis in vislist:                              # per-display enter routine
+        a.label("ent_" + vis)
+        a.db(0xC7, 0x06).abs16("viz_df").abs16(_COMBO_DF[vis])
+        a.db(0xE9).rel16("ent_txt")                  # (all increment-2 displays text)
+    a.label("viztab")
+    for vis in vislist:
+        a.abs16("ent_" + vis)
+
+
+def _emit_combo_vars(a: "_Asm", vislist: list, wave: str) -> None:
+    """Emit the union of the dispatched displays' state, deduplicated by name
+    (only one display runs at a time, so the per-mode state can share memory),
+    plus the dispatch pointers."""
+    _emit_scope_vars(a, "text5", wave)               # text5's set (incl vu/vupeak)
+    if "vu" in vislist:                              # vu-only extras text5 lacks
+        a.label("vurow"); a.db(0x00, 0x00)
+        a.label("fx0"); a.db(0x00, 0x00)
+        a.label("fx1"); a.db(0x00, 0x00)
+        a.label("fy0"); a.db(0x00, 0x00)
+        a.label("fy1"); a.db(0x00, 0x00)
+    a.label("cur_viz"); a.db(0x00)                   # initial display (loader-patched)
+    a.label("viz_df"); a.abs16("drawframe")          # current drawframe pointer
+    a.label("viz_bl"); a.abs16("blit")               # current blit pointer
+    a.label("viz_skip"); a.db(0x06, 0x00)            # retraces/frame
 
 
 def _emit_draw_wait(a: "_Asm", draw_skip: int) -> None:
@@ -3011,7 +3062,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     a.db(0xFB)                                        # sti
     # ---- foreground: a live scope redraws; static/none just wait for a key -----
     if multi:
-        _emit_viz_dispatch_fg(a)                      # V cycles the display live
+        _emit_viz_dispatch_fg(a, len(vislist))        # V cycles the display live
     elif vis and not static:
         _emit_draw_wait(a, draw_skip)
     else:
@@ -3191,8 +3242,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
         a.db(0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)      # pop si,dx,cx,bx,ax; iret
     if multi:                                        # all dispatched renderers
-        _emit_scope_code(a, "text5", False)           # text5 defines drawframe+blit
-        a.label("noop_df"); a.db(0xC3)                # "none": draw nothing (ret)
+        _emit_combo_code(a, vislist)
     elif not static:                                 # the static poster needs no renderer
         _emit_scope_code(a, vis, real_scope)          # scope renderers (shared)
     # ---- variables + data ------------------------------------------------------
@@ -3240,11 +3290,10 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.label("wavetbl"); a.bytes(wave_table)      # 256-entry oscillator cycle
     if static:
         a.label("poster"); a.bytes(poster)               # the baked 320x200x4 song picture
+    elif multi:                                      # dispatch: union of viz state
+        _emit_combo_vars(a, vislist, wave)
     else:
         _emit_scope_vars(a, vis, wave)                # shared + per-vis draw state
-    if multi:                                        # viz dispatch state
-        a.label("cur_viz"); a.db(0x00)               # 0 text5 / 1 none (loader patches)
-        a.label("viz_df"); a.abs16("drawframe")      # current drawframe pointer
     if stream_at is None:
         a.label("stream"); a.bytes(stream)
     else:

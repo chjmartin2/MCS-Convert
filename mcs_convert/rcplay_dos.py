@@ -146,7 +146,7 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
             bank = (D._sb_wave_bank("square")
                     if sb and bank_at is None else b"")
             # "combo" = the live-dispatch body (V cycles the displays mid-song)
-            vislist = ["text5", "none"] if vis == "combo" else None
+            vislist = ["text5", "vu", "none"] if vis == "combo" else None
             return D._assemble_spk4(100, 160, 1, b"",
                                     "text5" if vis == "combo" else vis,
                                     D._draw_skip_for("text5", None), sb=sb,
