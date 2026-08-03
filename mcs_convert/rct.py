@@ -270,27 +270,35 @@ def write_rct(song: RctSong) -> bytes:
 
 
 def make_perf(target: int, divider: int, samps_per_sub: int, total_subs: int,
-              stream: bytes, viz: bool = True) -> bytes:
-    """Build one PERF chunk payload (header + stream) for `write_rct`."""
+              stream: bytes, viz: bool = True, version: int = 1) -> bytes:
+    """Build one PERF chunk payload (header + stream) for `write_rct`.
+
+    Stream versions: 1 = device-ready events (ports/increments baked for the
+    header's divider). 2 (4voice only) = PITCH-CODED events -- each note word
+    is 8.8 fixed-point MIDI instead of a rate-specific phase increment, so
+    the player converts to increments at LOAD time for a runtime-chosen mix
+    rate (the header divider is the author's intended default)."""
     if target not in PERF_TARGETS:
         raise ValueError(f"unknown PERF target {target}")
+    if version not in (1, 2):
+        raise ValueError(f"unknown PERF stream version {version}")
     if len(stream) > _MAX_STREAM:
         raise ValueError(
             f"PERF stream is {len(stream)} bytes — past the ~50 KB DOS player "
             f"cap. Shorten the song or reduce the mixing rate.")
-    return (bytes([target, 1]) +
+    return (bytes([target, version]) +
             struct.pack("<HHH", divider, samps_per_sub, total_subs) +
             bytes([1 if viz else 0, 0, 0, 0]) +
             struct.pack("<I", len(stream)) + stream)
 
 
 def parse_perf(payload: bytes) -> dict:
-    """PERF chunk payload -> dict(target, divider, samps_per_sub, total_subs,
-    viz, stream)."""
+    """PERF chunk payload -> dict(target, version, divider, samps_per_sub,
+    total_subs, viz, stream)."""
     if len(payload) < 16:
         raise ValueError("PERF chunk too short")
     target, ver = payload[0], payload[1]
-    if ver != 1:
+    if ver not in (1, 2):
         raise ValueError(f"PERF stream version {ver} not supported")
     divider, samps, total = struct.unpack_from("<HHH", payload, 2)
     viz = bool(payload[8] & 1)
@@ -298,8 +306,8 @@ def parse_perf(payload: bytes) -> dict:
     stream = payload[16:16 + slen]
     if len(stream) != slen:
         raise ValueError("PERF stream truncated")
-    return dict(target=target, divider=divider, samps_per_sub=samps,
-                total_subs=total, viz=viz, stream=stream)
+    return dict(target=target, version=ver, divider=divider,
+                samps_per_sub=samps, total_subs=total, viz=viz, stream=stream)
 
 
 # --- reading -----------------------------------------------------------------

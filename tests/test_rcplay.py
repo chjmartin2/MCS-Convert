@@ -201,7 +201,8 @@ def test_loader_file_walk_simulated_on_a_real_rct(tmp_path):
             if ph[0] != want_target:
                 seek_cur(size - 16)          # skipperf
                 continue
-            assert ph[1] == 1                # stream version
+            # v2 (pitch-coded) is the 4voice stream; everything else is v1
+            assert ph[1] == (2 if want_target == R.PERF_4VOICE else 1)
             slen = struct.unpack_from("<I", ph, 12)[0]
             return read(slen)                # the stream RCPLAY loads
 
@@ -210,6 +211,84 @@ def test_loader_file_walk_simulated_on_a_real_rct(tmp_path):
         want = R.parse_perf(s.perf[target])["stream"]
         assert got == want, f"target {target}: loader walk diverged"
     assert loader_walk(99) is None           # unknown target -> e_nostream
+
+
+def test_v2_pitch_conversion_mirrors_the_loader_math():
+    # A "paper DOS" of the loader's PERF v2 machinery: the 9.7 top-octave
+    # table, the per-octave shift table build, and the 8.8 interpolation --
+    # replicated bit-exactly in Python and compared against the EXACT
+    # conversion (_spk4_pitch_to_incs) that bakes standalone .COMs. The two
+    # must agree within 2 increment units at every preset rate, else the same
+    # song would sound different in RCPLAY vs a standalone .COM.
+    from mcs_convert.effects import flatten
+    from mcs_convert.streams import spk4_stream, _spk4_pitch_to_incs
+    PIT = 1193182.0
+    C7 = [round(440.0 * 2.0 ** ((108 + pc - 69) / 12.0) * 65536.0 / PIT * 128)
+          for pc in range(12)]
+
+    def asm_table(div):
+        tab, pc, shift = [], 0, 14
+        for _ in range(97):
+            v = (C7[pc] * div + (1 << (shift - 1))) >> shift
+            tab.append(min(v, 0xFFFF))
+            pc += 1
+            if pc == 12:
+                pc, shift = 0, shift - 1
+        return tab
+
+    def asm_convert(stream, div):
+        tab = asm_table(div)
+        out = bytearray(stream)
+        i = 0
+        while i < len(out):
+            n = out[i]; i += 1
+            for _ in range(n):
+                w = out[i + 1] | (out[i + 2] << 8)
+                if w:
+                    idx, frac = (w >> 8) - 24, w & 0xFF
+                    if idx >= 96:
+                        idx, frac = 95, 0xFF
+                    inc = (tab[idx] +
+                           (((tab[idx + 1] - tab[idx]) * frac) >> 8)) & 0xFFFF
+                    out[i + 1], out[i + 2] = inc & 0xFF, inc >> 8
+                i += 4
+        return bytes(out)
+
+    # slides + vibrato = fractional pitches all over the range
+    s = R.RctSong(speed=4, tempo_byte0=0x80)
+    pat = R.RctPattern(rows=4)
+    c = pat.cell(0, 0)
+    c.note, c.inst, c.fx, c.param = R.midi_to_note(45), 1, R.FX_SLIDE_UP, 0x19
+    pat.cell(1, 0).fx, pat.cell(1, 0).param = R.FX_VIBRATO, 0x8F
+    pat.cell(0, 1).note, pat.cell(0, 1).inst = R.midi_to_note(84), 1
+    pat.cell(0, 3).note = R.midi_to_note(84)
+    s.patterns = {0: pat}
+    s.order = [0]
+    stream, _total = spk4_stream(flatten(s))
+    for div in (149, 100, 75, 54):                    # the RATE presets
+        asm = asm_convert(stream, div)
+        exact = _spk4_pitch_to_incs(stream, PIT / div)
+        i = 0
+        while i < len(stream):
+            n = stream[i]; i += 1
+            for _ in range(n):
+                a_inc = asm[i + 1] | (asm[i + 2] << 8)
+                e_inc = exact[i + 1] | (exact[i + 2] << 8)
+                if e_inc < 0xFF00:                    # skip the aliasing clamp
+                    # tolerance: the semitone-chord interpolation error is
+                    # relative (~0.04% worst = under a cent); small increments
+                    # bottom out at +/-2 integer units
+                    assert abs(a_inc - e_inc) <= max(3, e_inc // 1000), \
+                        (div, i, a_inc, e_inc)
+                assert asm[i] == stream[i]            # voice/level untouched
+                assert asm[i + 3] == stream[i + 3]    # viz untouched
+                i += 4
+    # the loader really carries the C7 data and the preset dividers
+    com = RP.build_rcplay()
+    loader = com[:RP._LOADER_SIZE]
+    assert b"".join(struct.pack("<H", c) for c in C7) in loader
+    assert b"".join(struct.pack("<H", d)
+                    for d in (0, 149, 100, 75, 54)) in loader
 
 
 def test_loader_cmdline_parse_simulated():

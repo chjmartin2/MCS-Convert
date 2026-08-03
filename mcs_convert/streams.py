@@ -66,11 +66,35 @@ def _voice_rows(flat: FlatSong):
 
 
 # --- 4-voice PC speaker / SoundBlaster stream --------------------------------
+#
+# PERF v2: the note word is PITCH-CODED -- 8.8 fixed-point MIDI (so vibrato's
+# cents survive), NOT a phase increment. Increments are rate-specific
+# (freq*65536/Fs), and baking them froze the mix rate at save time; a pitch
+# word converts to an increment for ANY rate with one table interpolation, so
+# RCPLAY does that once at LOAD time for a runtime-chosen rate (the proven
+# engines still eat increments, byte-identical). Standalone .COMs convert in
+# Python at build time via _spk4_pitch_to_incs. Word 0 = note off.
 
-def spk4_stream(flat: FlatSong, fs: float) -> Tuple[bytes, int]:
-    """(stream, total_subs) in the 4-voice engine's record format. Emits a
-    record only when a voice's (inc, level) changes or it re-attacks, so held
-    notes cost nothing and slides are one small record per sub-tick."""
+PITCH_BASE = 24                  # 8.8 pitch words span MIDI [24, 120)
+PITCH_TOP = 120
+
+
+def _pitch_word(midi: float) -> int:
+    """Fractional MIDI -> the stream's 8.8 pitch word (clamped, never 0)."""
+    return max(PITCH_BASE * 256,
+               min(PITCH_TOP * 256 - 1, round(midi * 256)))
+
+
+def _hz_to_midi(hz: float) -> float:
+    return 69.0 + 12.0 * math.log2(hz / 440.0)
+
+
+def spk4_stream(flat: FlatSong) -> Tuple[bytes, int]:
+    """(stream, total_subs) in the 4-voice engine's record format, with
+    PITCH-CODED note words (v2). Emits a record only when a voice's
+    (pitch, level) changes or it re-attacks, so held notes cost nothing and
+    slides are one small record per sub-tick. The noise voice's word encodes
+    its LFSR clock frequency the same way (it converts identically)."""
     rows = _voice_rows(flat)
     noise = flat.channels[3].kind == "noise"
     last: List[Tuple[int, int]] = [(0, 0)] * 4       # engines start silent
@@ -80,27 +104,48 @@ def spk4_stream(flat: FlatSong, fs: float) -> Tuple[bytes, int]:
         for v in range(4):
             pitch, vol, onset, _wave = row[v]
             if pitch is None:
-                inc = lvl = viz = 0
+                word = lvl = viz = 0
             elif v == 3 and noise:
-                inc = D._spk4_noise_inc(pitch >= D._DRUM_BRIGHT_MIDI, fs)
+                bright = pitch >= D._DRUM_BRIGHT_MIDI
+                word = _pitch_word(_hz_to_midi(
+                    D._SPK4_NOISE_BRIGHT_HZ if bright
+                    else D._SPK4_NOISE_DARK_HZ))
                 lvl = D._sb_level(round(vol * 127 / 15)) if vol else 0
                 viz = D._NOISE_VIZ_P
             else:
-                freq = midi_to_freq(pitch)
-                inc = D._spk4_inc(freq, fs)
+                word = _pitch_word(pitch)
                 lvl = D._sb_level(round(vol * 127 / 15)) if vol else 0
-                viz = D._viz_period(freq)
-            if (inc, lvl) != last[v] or onset:
-                recs.append((v, inc, lvl, viz if inc else 0))
-                last[v] = (inc, lvl)
+                viz = D._viz_period(midi_to_freq(pitch))
+            if (word, lvl) != last[v] or onset:
+                recs.append((v, word, lvl, viz if word else 0))
+                last[v] = (word, lvl)
         out.append(len(recs))
-        for v, inc, lvl, viz in recs:
+        for v, word, lvl, viz in recs:
             out += bytes([(v & 0x0F) | ((lvl & 0x0F) << 4),
-                          inc & 0xFF, (inc >> 8) & 0xFF, viz & 0xFF])
+                          word & 0xFF, (word >> 8) & 0xFF, viz & 0xFF])
     out.append(4)                                    # trailing all-off sub-tick
     for v in range(4):
         out += bytes([v, 0, 0, 0])
     return bytes(out), flat.total_subs + 1
+
+
+def _spk4_pitch_to_incs(stream: bytes, fs: float) -> bytes:
+    """Convert a v2 pitch-coded 4-voice stream to device-ready increments for
+    `fs` (what the DOS loader does at load time, in exact math -- used to bake
+    standalone .COMs at their build-time rate)."""
+    out = bytearray(stream)
+    i = 0
+    while i < len(out):
+        n = out[i]
+        i += 1
+        for _ in range(n):
+            word = out[i + 1] | (out[i + 2] << 8)
+            if word:
+                freq = 440.0 * 2.0 ** ((word / 256.0 - 69.0) / 12.0)
+                inc = D._spk4_inc(freq, fs)
+                out[i + 1], out[i + 2] = inc & 0xFF, (inc >> 8) & 0xFF
+            i += 4
+    return bytes(out)
 
 
 # --- 1-voice PC speaker stream -----------------------------------------------
@@ -305,12 +350,14 @@ def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, byte
         return bytes([len(rec)]) + b"".join(          # so auto-repeat rewinds from
             bytes([p, v]) for p, v in rec)            # a quiet state (like build_com)
 
-    s4, t4 = spk4_stream(flat, fs)                    # (has its own all-off tail)
+    s4, t4 = spk4_stream(flat)                        # (has its own all-off tail)
     s1, t1, ts1 = mono_stream(flat, arp=True)         # arp on its own ~62 Hz clock
     st, tt = tandy_stream(flat)
     sf, tf = sbfm_stream(flat)                        # (all-off tail too)
     return {
-        PERF_4VOICE: make_perf(PERF_4VOICE, div4, samps, t4, s4),
+        # v2 = pitch-coded: div4/samps are the AUTHOR'S intended rate; the
+        # player may convert for a different runtime-chosen rate at load
+        PERF_4VOICE: make_perf(PERF_4VOICE, div4, samps, t4, s4, version=2),
         PERF_1VOICE: make_perf(PERF_1VOICE, _subtick_divider(ts1), 1, t1 + 1,
                                s1 + _sil(D._spk_note_off())),
         PERF_TANDY: make_perf(PERF_TANDY, sdiv, 1, tt + 1,
@@ -347,12 +394,14 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
     if mode == "4voice":
         if foreground:
             fs_fg = float(mix_rate) if mix_rate else D._FG_FS
-            stream, total = spk4_stream(flat, fs_fg)
+            stream, total = spk4_stream(flat)
+            stream = _spk4_pitch_to_incs(stream, fs_fg)
             return D._assemble_spk4_fg(_subtick_divider(subtick_s), total, stream,
                                        fs_fg)
         div = D._spk4_div_for(mix_rate)
         fs = D._PIT_HZ / div
-        stream, total = spk4_stream(flat, fs)
+        stream, total = spk4_stream(flat)
+        stream = _spk4_pitch_to_incs(stream, fs)      # bake at the build rate
         samps = max(1, min(65535, round(fs * subtick_s)))
         wave_table = b""
         scope_wave = "square"

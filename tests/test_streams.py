@@ -31,7 +31,7 @@ def _note(midi, **kw):
 
 def test_spk4_stream_walks_like_the_engine_expects():
     s = _rct(r0c0=_note(69), r0c3=dict(note=R.midi_to_note(84)))   # A4 + noise
-    stream, total = spk4_stream(flatten(s), fs=11931.82)
+    stream, total = spk4_stream(flatten(s))
     assert total == 17                                # 16 sub-ticks + all-off tail
     # walk the records exactly as the ISR does: [n][voice|lvl<<4, lo, hi, viz]*
     i = subs = 0
@@ -43,16 +43,23 @@ def test_spk4_stream_walks_like_the_engine_expects():
             i += 4
         subs += 1
     assert i == len(stream) and subs == total
-    # sub-tick 0 carries the A4 note-on with the right increment + a noise-on
+    # sub-tick 0 carries the A4 note-on: PITCH-CODED (8.8 MIDI, v2), and the
+    # rate conversion produces the engine's exact increment
     n0 = stream[0]
     assert n0 == 2
-    inc = stream[2] | (stream[3] << 8)
+    word = stream[2] | (stream[3] << 8)
+    assert word == 69 * 256                           # A4 = MIDI 69, no cents
+    from mcs_convert.streams import _spk4_pitch_to_incs
+    baked = _spk4_pitch_to_incs(stream, 11931.82)
+    inc = baked[2] | (baked[3] << 8)
     assert inc == D._spk4_inc(440.0, 11931.82)
+    # note-off words stay 0 through the conversion (the mute sentinel)
+    assert baked[-4:] == stream[-4:] == bytes([3, 0, 0, 0])
 
 
 def test_spk4_stream_slides_emit_one_small_record_per_subtick():
     s = _rct(r0c0=_note(60, fx=R.FX_SLIDE_UP, param=0x19))
-    stream, _ = spk4_stream(flatten(s), fs=11931.82)
+    stream, _ = spk4_stream(flatten(s))
     # 4 sub-ticks of slide = 4 records for voice 0 (one retune each), then off
     recs = 0
     i = 0

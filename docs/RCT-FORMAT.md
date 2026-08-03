@@ -100,8 +100,8 @@ select (`O`) which persists on the channel until changed, and speed (`F`).
 | size | field |
 |-----:|-------|
 | 1 | target: 1 tandy, 2 1voice, 3 4voice, 4 sbfm (OPL2 register stream) |
-| 1 | stream format version (1) |
-| 2 | PIT divider (ISR rate; for 4voice also the reference mixing rate) |
+| 1 | stream format version (1 device-ready; 2 pitch-coded, 4voice only) |
+| 2 | PIT divider (ISR rate; for 4voice the AUTHOR'S INTENDED mixing rate) |
 | 2 | samples per sub-tick |
 | 2 | total sub-ticks |
 | 1 | flags (bit0: stream carries viz bytes) |
@@ -113,12 +113,23 @@ Stream formats are exactly what the proven `.COM` engines consume:
 
 - **tandy / 1voice**: per sub-tick `[count] [port, value]×count` — a dumb
   (port, value) player. Viz records ride along as pseudo-ports 0xF0–0xF3.
-- **4voice**: per sub-tick `[nchanges] [voice|level<<4, inc_lo, inc_hi, viz]×n`
-  — phase-accumulator increments at the reference rate. The same stream drives
-  the ISR engine (fixed rate), the calibrated foreground engine (increments
-  rescaled to measured loop speed at startup), **and the SoundBlaster DAC
-  engine** (the level nibble becomes real amplitude through its wavetable
-  bank) — which is why the DAC has no PERF id of its own.
+- **4voice**: per sub-tick `[nchanges] [voice|level<<4, word_lo, word_hi,
+  viz]×n`. In stream **version 2** (the current tracker output) the word is
+  **PITCH-CODED: 8.8 fixed-point MIDI** (0 = note off; the noise voice's word
+  encodes its LFSR clock frequency the same way). The player converts every
+  word to a phase-accumulator increment ONCE at load time, for a mixing rate
+  chosen at run time (RCPLAY's RATE setting: AUTO = the header divider, or
+  8/12/16/22 kHz) — via a 97-entry table (MIDI 24–120) built from a 12-entry
+  top-octave constant table with per-octave shifts, plus linear interpolation
+  on the fraction (worst error under a cent; the bottom octave bottoms out at
+  the increment's own integer quantization). Version 1 carries device-ready
+  increments at the header rate (legacy files play, RATE is ignored). The
+  same stream drives the ISR engine, the calibrated foreground engine
+  (increments rescaled to measured loop speed at startup), **and the
+  SoundBlaster DAC engine** (the level nibble becomes real amplitude through
+  its wavetable bank) — which is why the DAC has no PERF id of its own.
+  Standalone `.COM` exports bake the conversion in Python at build time
+  (`--mix-rate`), so their engines are untouched.
 - **sbfm** (id 4): same record shape, but the word is a **packed OPL2 note
   word** on voices 0–2 (0 = key off) and a **0xBD rhythm register value** on
   voice 3 (clear-then-set strikes the drums). One record set per sub-tick;

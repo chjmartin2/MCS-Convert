@@ -56,6 +56,14 @@ slow (XT-class) CPU gets the calibrated FOREGROUND engine, a fast one gets
 the ISR engine with a live visualization. The VU display (/V6) works on
 EVERY target; text5/VGA apply to the 4-voice ISR engine.
 
+Runtime mix rate (PERF v2): the 4voice stream is PITCH-CODED (8.8 MIDI
+words), so the RATE setting (AUTO / 8 / 12 / 16 / 22 kHz) picks the 4voice
+and SB-DAC mixing rate at load time — the loader builds a pitch->increment
+table for the chosen rate and converts the loaded stream in place, then the
+proven increment-eating engines run untouched. AUTO plays the author's
+saved rate from the PERF header; v1 (increment) streams still play at
+their baked rate.
+
 Embedded engine builds:
     0  4voice foreground (no display — the XT path)
     1  4voice ISR + text5 combined monitor      2  4voice ISR + VGA scopes
@@ -377,8 +385,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE9).rel16("findperf")
 
     a.label("gotperf")
-    a.db(0x80, 0x3E).abs16("phdr", 1).db(0x01)       # stream version 1?
-    _jne_far(a, "h_e_fmt")
+    a.db(0xA0).abs16("phdr", 1)                      # stream version: 1 is
+    a.db(0x3C, 0x01).db(0x74).rel8("gp_v")           # device-ready; 2 is the
+    a.db(0x3C, 0x02)                                 # pitch-coded 4voice
+    _jne_far(a, "h_e_fmt")                           # stream (converted at
+    a.db(0x80, 0x3E).abs16("p_want").db(0x03)        # load for the chosen
+    _jne_far(a, "h_e_fmt")                           # mix rate)
+    a.label("gp_v")
     a.db(0x83, 0x3E).abs16("phdr", 14).db(0x00)      # length high word == 0?
     _jne_far(a, "h_e_big")
     a.db(0xA1).abs16("phdr", 12)                     # ax = length low
@@ -389,6 +402,30 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x8B, 0x1E).abs16("handle").db(0xB4, 0x3F).db(0xCD, 0x21)
     a.db(0x73, 0x03).db(0xE9).rel16("h_e_read")
     a.db(0x8B, 0x1E).abs16("handle").db(0xB4, 0x3E).db(0xCD, 0x21)   # close
+
+    # ---- effective mix rate: default = the header's (author's) divider; a
+    # v2 pitch-coded stream may be re-rated by the RATE setting, in which case
+    # samples/sub-tick rescale and the stream converts to increments in place
+    a.db(0xA1).abs16("phdr", 2).db(0xA3).abs16("e_div")
+    a.db(0xA1).abs16("phdr", 4).db(0xA3).abs16("e_samps")
+    a.db(0x80, 0x3E).abs16("phdr", 1).db(0x02)       # pitch-coded?
+    a.db(0x74, 0x03).db(0xE9).rel16("nc_done")       # v1: nothing to convert
+    a.db(0xA0).abs16("v_rate")
+    a.db(0x08, 0xC0).db(0x74).rel8("nc_tab")         # AUTO -> author's rate
+    a.db(0xB4, 0x00).db(0x01, 0xC0).db(0x89, 0xC6)   # si = setting * 2
+    a.db(0x8B, 0x84).abs16("t_rdiv")                 # the preset divider
+    a.db(0xA3).abs16("e_div")
+    a.db(0xA1).abs16("phdr", 4)                      # rescale samples/sub-tick:
+    a.db(0xF7, 0x26).abs16("phdr", 2)                # dx:ax = samps * div
+    a.db(0x8B, 0x1E).abs16("e_div")
+    a.db(0x89, 0xD9).db(0xD1, 0xE9)                  # cx = e_div/2 (rounding)
+    a.db(0x01, 0xC8).db(0x83, 0xD2, 0x00)
+    a.db(0xF7, 0xF3)                                 # / e_div
+    a.db(0xA3).abs16("e_samps")
+    a.label("nc_tab")
+    a.db(0xE8).rel16("build_ptab")                   # increments for e_div...
+    a.db(0xE8).rel16("conv_v2")                      # ...written into the heap
+    a.label("nc_done")
 
     # ---- choose + patch + go -------------------------------------------------
     a.db(0xA0).abs16("p_target")
@@ -558,8 +595,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("cyc_v")
     a.db(0xE9).rel16("browser")
     a.label("bc_r6")
-    a.db(0x83, 0xFA, 15).db(0x75).rel8("bc_k")
+    a.db(0x83, 0xFA, 15).db(0x75).rel8("bc_r7")
     a.db(0xE8).rel16("cyc_p")
+    a.db(0xE9).rel16("browser")
+    a.label("bc_r7")
+    a.db(0x83, 0xFA, 17).db(0x75).rel8("bc_k")
+    a.db(0xE8).rel16("cyc_r")
     a.db(0xE9).rel16("browser")
     a.label("bc_k")
     a.db(0xE9).rel16("b_key")
@@ -632,6 +673,11 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x3C, 0x03).db(0x72, 0x02).db(0xB0, 0x00)   # (C0 / 1E0 / 2C0)
     a.db(0xA2).abs16("v_tport")
     a.db(0xC3)
+    a.label("cyc_r")
+    a.db(0xA0).abs16("v_rate").db(0xFE, 0xC0)        # rate: AUTO/8/12/16/22K
+    a.db(0x3C, 0x05).db(0x72, 0x02).db(0xB0, 0x00)   # (v2 4voice/DAC streams)
+    a.db(0xA2).abs16("v_rate")
+    a.db(0xC3)
     a.label("cyc_v")                                 # display: 0>5>6>8>9>0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
@@ -679,11 +725,15 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("cyc_v")
     a.db(0xE9).rel16("settings")
     a.label("sc_2p")
-    a.db(0x83, 0xFA, 10).db(0x75).rel8("sc_3")       # row 10: tandy port
+    a.db(0x83, 0xFA, 10).db(0x75).rel8("sc_2r")      # row 10: tandy port
     a.db(0xE8).rel16("cyc_p")
     a.db(0xE9).rel16("settings")
+    a.label("sc_2r")
+    a.db(0x83, 0xFA, 12).db(0x75).rel8("sc_3")       # row 12: mix rate
+    a.db(0xE8).rel16("cyc_r")
+    a.db(0xE9).rel16("settings")
     a.label("sc_3")
-    a.db(0x83, 0xFA, 17).db(0x75).rel8("s_key_j")    # row 17: back
+    a.db(0x83, 0xFA, 18).db(0x75).rel8("s_key_j")    # row 18: back
     a.db(0xE9).rel16("browser")
     a.label("s_haskey")
     a.db(0x30, 0xE4).db(0xCD, 0x16)
@@ -702,8 +752,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE8).rel16("cyc_v")
     a.db(0xEB).rel8("settings_j")
     a.label("s_p")
-    a.db(0x3C, ord("P")).db(0x75).rel8("s_key_j")
+    a.db(0x3C, ord("P")).db(0x75).rel8("s_r")
     a.db(0xE8).rel16("cyc_p")
+    a.db(0xEB).rel8("settings_j")
+    a.label("s_r")
+    a.db(0x3C, ord("R")).db(0x75).rel8("s_key_j")
+    a.db(0xE8).rel16("cyc_r")
     a.label("settings_j")
     a.db(0xE9).rel16("settings")
     a.label("s_key_j")
@@ -775,6 +829,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _puts_at(a, "s_re", 11, 42, 0x08)                # clickable value
     _puts_at(a, "s_rv", 13, 42, 0x08)
     _puts_at(a, "s_rp", 15, 42, 0x08)
+    _puts_at(a, "s_rr", 17, 42, 0x08)
     a.db(0xA0).abs16("v_target")
     a.db(0xE8).rel16("vstr_t")
     _val(9, 51, 0x0E)
@@ -788,7 +843,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA0).abs16("v_tport")
     a.db(0xE8).rel16("vstr_p")
     _val(15, 51, 0x0E)
-    _puts_at(a, "s_rhint", 17, 42, 0x08)
+    a.db(0xA0).abs16("v_rate")
+    a.db(0xE8).rel16("vstr_r")
+    _val(17, 51, 0x0E)
+    _puts_at(a, "s_rhint", 19, 42, 0x08)
     _puts_at(a, "s_keys", 24, 1, 0x08)
     a.db(0xE8).rel16("draw_caps")
     # scroll window: top <= sel <= top+LIST_ROWS-1
@@ -844,12 +902,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _puts_at(a, "s_le", 6, 4, 0x07)
     _puts_at(a, "s_lv", 8, 4, 0x07)
     _puts_at(a, "s_lp", 10, 4, 0x07)
-    _puts_at(a, "s_n1", 12, 4, 0x08)
-    _puts_at(a, "s_n2", 13, 4, 0x08)
-    _puts_at(a, "s_n3", 14, 4, 0x08)
-    _puts_at(a, "s_n4", 15, 4, 0x08)
-    _puts_at(a, "s_n5", 16, 4, 0x08)
-    _puts_at(a, "s_back", 17, 4, 0x08)
+    _puts_at(a, "s_lr", 12, 4, 0x07)
+    _puts_at(a, "s_n1", 13, 4, 0x08)
+    _puts_at(a, "s_n2", 14, 4, 0x08)
+    _puts_at(a, "s_n3", 15, 4, 0x08)
+    _puts_at(a, "s_n4", 16, 4, 0x08)
+    _puts_at(a, "s_n5", 17, 4, 0x08)
+    _puts_at(a, "s_back", 18, 4, 0x08)
     a.db(0xA0).abs16("v_target")
     a.db(0xE8).rel16("vstr_t")
     a.db(0xBF).bytes(_w((4 * 80 + 18) * 2)).db(0xB4, 0x0E)
@@ -866,6 +925,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA0).abs16("v_tport")
     a.db(0xE8).rel16("vstr_p")
     a.db(0xBF).bytes(_w((10 * 80 + 18) * 2)).db(0xB4, 0x0E)
+    a.db(0xE8).rel16("puts")
+    a.db(0xA0).abs16("v_rate")
+    a.db(0xE8).rel16("vstr_r")
+    a.db(0xBF).bytes(_w((12 * 80 + 18) * 2)).db(0xB4, 0x0E)
     a.db(0xE8).rel16("puts")
     a.db(0xE8).rel16("draw_caps")
     a.db(0xC3)
@@ -896,6 +959,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("vstr_p")                                # al -> si (tandy ports)
     a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
     a.db(0x05).abs16("t_tps").db(0x89, 0xC6)
+    a.db(0xC3)
+    a.label("vstr_r")                                # al -> si (mix rates)
+    a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
+    a.db(0x05).abs16("t_rate").db(0x89, 0xC6)
     a.db(0xC3)
     a.label("ynstr")                                 # al flag -> si YES / --
     a.db(0x08, 0xC0)
@@ -973,6 +1040,71 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA0).abs16("opl_hw").db(0xE8).rel16("ynstr")
     _val(22, 40, 0x1F)
     _puts_at(a, "s_e2", 22, 46, 0x1B)                # ISR spelled out
+    a.db(0xC3)
+
+    # ---- PERF v2: build the pitch->increment table for the effective rate ----
+    # inc(midi m) = C7[m mod 12] * e_div >> (7 + octaves-below-top), where C7
+    # holds the top octave (MIDI 108-119) as freq*65536/PIT in 9.7 fixed point.
+    # 97 entries (MIDI 24..120; the 97th feeds the interpolation), each rounded
+    # and clamped to 65535 (a super-Nyquist pitch aliases either way).
+    a.label("build_ptab")
+    a.db(0xBB).abs16("ptab")                         # bx = write pointer
+    a.db(0x31, 0xF6)                                 # si = 0 (pitch class * 2)
+    a.db(0xB1, 14)                                   # cl = shift (bottom octave)
+    a.db(0xBD).bytes(_w(97))                         # bp = entries
+    a.label("bt_e")
+    a.db(0x8B, 0x84).abs16("c7tab")                  # ax = C7[pc]
+    a.db(0xF7, 0x26).abs16("e_div")                  # dx:ax = C7 * divider
+    a.db(0xBF, 0x01, 0x00)                           # di = 1<<(shift-1)
+    a.db(0xFE, 0xC9).db(0xD3, 0xE7).db(0xFE, 0xC1)   # (the rounding half)
+    a.db(0x01, 0xF8).db(0x83, 0xD2, 0x00)            # add ax,di; adc dx,0
+    a.db(0x51)                                       # push cx
+    a.label("bt_s")
+    a.db(0xD1, 0xEA).db(0xD1, 0xD8)                  # shr dx,1; rcr ax,1
+    a.db(0xFE, 0xC9).db(0x75).rel8("bt_s")           # ... shift times
+    a.db(0x59)                                       # pop cx
+    a.db(0x09, 0xD2).db(0x74).rel8("bt_ok")          # residue -> clamp
+    a.db(0xB8).bytes(_w(0xFFFF))
+    a.label("bt_ok")
+    a.db(0x89, 0x07).db(0x43, 0x43)                  # store; bx += 2
+    a.db(0x83, 0xC6, 0x02)                           # next pitch class
+    a.db(0x83, 0xFE, 24).db(0x72).rel8("bt_n")       # octave wrap?
+    a.db(0x31, 0xF6).db(0xFE, 0xC9)                  # pc = 0; shift -= 1
+    a.label("bt_n")
+    a.db(0x4D).db(0x75).rel8("bt_e")                 # dec bp; jnz
+    a.db(0xC3)
+
+    # ---- PERF v2: convert the loaded 4voice stream to increments, in place --
+    # walk [n][voice|lvl, pitch_lo, pitch_hi, viz]* records; each nonzero 8.8
+    # pitch word becomes T[idx] + (T[idx+1]-T[idx])*frac/256 (word 0 = off).
+    a.label("conv_v2")
+    a.db(0xBE).bytes(_w(heap))                       # si = the loaded stream
+    a.db(0x8B, 0x2E).abs16("phdr", 6)                # bp = total sub-ticks
+    a.label("cv_rec")
+    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb; cx = event count
+    a.db(0xE3).rel8("cv_nx")
+    a.label("cv_ev")
+    a.db(0xAC)                                       # skip voice|level
+    a.db(0x8B, 0x04)                                 # ax = pitch word
+    a.db(0x09, 0xC0).db(0x74).rel8("cv_st")          # 0 = note off, stays 0
+    a.db(0x88, 0xE3).db(0xB7, 0x00)                  # bx = whole MIDI
+    a.db(0x83, 0xEB, 24)                             # table index = midi - 24
+    a.db(0xB4, 0x00).db(0x89, 0xC7)                  # di = fraction (cents)
+    a.db(0x83, 0xFB, 96).db(0x72).rel8("cv_i")       # clamp the top
+    a.db(0xBB, 95, 0x00).db(0xBF).bytes(_w(0xFF))
+    a.label("cv_i")
+    a.db(0xD1, 0xE3)                                 # word index
+    a.db(0x8B, 0x87).abs16("ptab", 2)                # T[idx+1]
+    a.db(0x2B, 0x87).abs16("ptab")                   # - T[idx] = delta
+    a.db(0xF7, 0xE7)                                 # * fraction
+    a.db(0x88, 0xE0).db(0x88, 0xD4)                  # >> 8
+    a.db(0x03, 0x87).abs16("ptab")                   # + T[idx]
+    a.label("cv_st")
+    a.db(0x89, 0x04)                                 # write the increment back
+    a.db(0x83, 0xC6, 0x03)                           # past word + viz
+    a.db(0xE2).rel8("cv_ev")
+    a.label("cv_nx")
+    a.db(0x4D).db(0x75).rel8("cv_rec")               # dec bp; jnz
     a.db(0xC3)
 
     # ---- OPL2 register write w/ bus-settle delays (al=reg, ah=val) -----------
@@ -1190,12 +1322,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_le", "E)  engine  :")
     strz("s_lv", "V)  display :")
     strz("s_lp", "P)  tny port:")
+    strz("s_lr", "R)  rate    :")
     strz("s_n1", "TARGET  AUTO plays the song's own hint on the hardware present")
     strz("s_n2", "ENGINE  FGND = self-calibrating loop, runs on any CPU, no display")
     strz("s_n3", "        ISR = timer engine + live displays; hidden on slow CPUs")
-    strz("s_n4", "DISPLAY NONE = play over a blank screen (slow video / recording)")
-    strz("s_n5", "TNYPORT C0 = real Tandy/PCjr, 1E0/2C0 = ISA cards; auto default")
-    strz("s_back", "T / E / V / P or click a row   ESC / right-click back")
+    strz("s_n4", "DISPLAY NONE = play over a blank screen. TNYPORT C0 = real Tandy")
+    strz("s_n5", "RATE    4voice/SB-DAC mix rate; AUTO = the song's saved rate")
+    strz("s_back", "T / E / V / P / R or click a row   ESC / right-click back")
     strz("s_bplay", "[ PLAY ]")
     strz("s_bset", "[ SETTINGS ]")
     strz("s_bquit", "[ QUIT ]")
@@ -1203,6 +1336,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_re", "ENGINE")
     strz("s_rv", "DISPLAY")
     strz("s_rp", "TNYPORT")
+    strz("s_rr", "RATE")
     strz("s_rhint", "right-click: settings")
     strz("s_e1", "FGND = ForeGrouND engine")
     strz("s_e2", "ISR = Interrupt Service Routine")
@@ -1240,6 +1374,16 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("t_tprt")                                # ...and the port words
     for port in (0x00C0, 0x01E0, 0x02C0):
         a.bytes(_w(port))
+    a.label("t_rate")                                # mix-rate names (6-slot)
+    for v in ("AUTO", "8KHZ", "12KHZ", "16KHZ", "22KHZ"):
+        a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
+    a.label("t_rdiv")                                # ...and their dividers
+    for dv in (0, 149, 100, 75, 54):                 # 0 = AUTO (header's rate)
+        a.bytes(_w(dv))
+    a.label("c7tab")                                 # top octave (MIDI 108-119)
+    for pc in range(12):                             # freq*65536/PIT in 9.7
+        a.bytes(_w(round(440.0 * 2.0 ** ((108 + pc - 69) / 12.0)
+                         * 65536.0 / D._PIT_HZ * 128.0)))
     a.label("patstr")
     a.bytes(b"*.RCT\x00")
     a.label("m_nofiles")
@@ -1265,6 +1409,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("v_force"); a.db(0)                      # 0 auto / 1 fg / 2 isr
     a.label("v_viz"); a.db(0)                        # 0 default / 5 / 6 / 8
     a.label("v_tport"); a.db(0)                      # 0 @C0 / 1 @1E0 / 2 @2C0
+    a.label("v_rate"); a.db(0)                       # 0 AUTO / 1..4 presets
+    a.label("e_div"); a.db(0, 0)                     # effective mix divider
+    a.label("e_samps"); a.db(0, 0)                   # effective samples/sub
+    a.label("ptab"); a.bytes(bytes(97 * 2))          # pitch->increment table
     a.label("p_target"); a.db(0)                     # per-play resolved target
     a.label("p_want"); a.db(0)                       # PERF id to search for
     a.label("sel"); a.db(0, 0)
@@ -1349,17 +1497,17 @@ def _emit_patch_tport(a: _Asm, lab: dict) -> None:
 def _emit_patch_pv(a: _Asm, lab: dict, entry: int) -> None:
     """Tandy / 1-voice: total + PIT divider, then jump in."""
     _emit_patch_common(a, lab)
-    a.db(0xA1).abs16("phdr", 2)                      # ax = divider
+    a.db(0xA1).abs16("e_div")                        # ax = effective divider
     _patch(a, lab["imm_div"])
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # mov ax,entry; jmp ax
 
 
 def _emit_patch_isr(a: _Asm, lab: dict, entry: int) -> None:
-    """4voice ISR: total + divider + samples/sub-tick."""
+    """4voice ISR: total + divider + samples/sub-tick (effective rate)."""
     _emit_patch_common(a, lab)
-    a.db(0xA1).abs16("phdr", 2)
+    a.db(0xA1).abs16("e_div")
     _patch(a, lab["imm_div"])
-    a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
+    a.db(0xA1).abs16("e_samps")                      # ax = samps_per_sub
     _patch(a, lab["sampsub"])
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)
 
@@ -1370,9 +1518,9 @@ def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
     256 - ((div*54924 + 0x8000) >> 16) -- exact over div 25..200). The DAC
     engine has NO PIT divider: the DSP's own clock paces everything."""
     _emit_patch_common(a, lab)
-    a.db(0xA1).abs16("phdr", 4)                      # ax = samps_per_sub
+    a.db(0xA1).abs16("e_samps")                      # ax = samps_per_sub
     _patch(a, lab["sampsub"])
-    a.db(0xA1).abs16("phdr", 2)                      # ax = divider
+    a.db(0xA1).abs16("e_div")                        # ax = effective divider
     a.db(0xBB).bytes(_w(54924))                      # bx = round(1e6/PIT * 2^16)
     a.db(0xF7, 0xE3)                                 # mul bx -> dx:ax
     a.db(0x05, 0x00, 0x80)                           # add ax,0x8000 (round)
@@ -1410,16 +1558,17 @@ def _emit_patch_nodraw(a: _Asm, lab: dict) -> None:
 
 def _emit_patch_fg(a: _Asm, lab: dict, entry: int) -> None:
     """Foreground: total; sub-tick divider = mix divider * samps; calibration
-    window M = 30000/divider iterations, reference elapsed = M * divider."""
+    window M = 30000/divider iterations, reference elapsed = M * divider.
+    All from the EFFECTIVE rate, so a re-rated v2 stream calibrates right."""
     _emit_patch_common(a, lab)
-    a.db(0xA1).abs16("phdr", 2)                      # ax = mix divider
-    a.db(0xF7, 0x26).abs16("phdr", 4)                # mul word[samps] -> DX:AX
+    a.db(0xA1).abs16("e_div")                        # ax = mix divider
+    a.db(0xF7, 0x26).abs16("e_samps")                # mul samps -> DX:AX
     _patch(a, lab["imm_div"])                        # sub-tick divider
     a.db(0xB8).bytes(_w(30000))                      # calM = 30000 / divider
     a.db(0x31, 0xD2)                                 # xor dx,dx
-    a.db(0xF7, 0x36).abs16("phdr", 2)                # div word[divider]
+    a.db(0xF7, 0x36).abs16("e_div")                  # div divider
     _patch(a, lab["imm_calM"])
-    a.db(0xF7, 0x26).abs16("phdr", 2)                # calref = calM * divider
+    a.db(0xF7, 0x26).abs16("e_div")                  # calref = calM * divider
     _patch(a, lab["imm_calref"])
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)
 
