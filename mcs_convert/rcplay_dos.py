@@ -74,7 +74,7 @@ ceiling.
 
 Embedded engine builds:
     0  4voice foreground (no display — the XT path)
-    1  4voice ISR + text5 combined monitor      2  4voice ISR + VGA scopes
+    1  4voice ISR combo (MLT-TEXT + none; V cycles live)  2  4voice ISR + VGA
     3  4voice ISR + VU meters                   4  Tandy + text3 scopes
     5  Tandy + VU meters                        6  1-voice + text2 scope
     7  1-voice + VU meters                      8  SoundBlaster DAC + real VGA scope
@@ -98,9 +98,11 @@ _CAL_THRESH = 6000               # PIT counts for 2048 iterations: above = XT-sl
 _MAX_FILES = 64                  # browser capacity (13 bytes each)
 _LIST_ROWS = 19                  # browser rows in the file box (rows 1..19)
 
-#: (mode, vis, foreground, sb, fm) for each embedded build
+#: (mode, vis, foreground, sb, fm) for each embedded build. "combo" = the
+#: ONE-BODY dispatch build: it compiles several displays and the V key cycles
+#: them LIVE mid-song (increment 1: text5 <-> none).
 BUILDS = (("4voice", "", True, False, False),       # 0 FG
-          ("4voice", "text5", False, False, False),  # 1 T5
+          ("4voice", "combo", False, False, False),  # 1 T5 (MLT-TEXT + none, V-cycle)
           ("4voice", "vga", False, False, False),    # 2 VGA
           ("4voice", "vu", False, False, False),     # 3 VU4
           ("tandy", "text3", False, False, False),   # 4 TAN
@@ -143,11 +145,14 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
         if mode == "4voice":
             bank = (D._sb_wave_bank("square")
                     if sb and bank_at is None else b"")
-            return D._assemble_spk4(100, 160, 1, b"", vis,
-                                    D._draw_skip_for(vis, None), sb=sb,
+            # "combo" = the live-dispatch body (V cycles the displays mid-song)
+            vislist = ["text5", "none"] if vis == "combo" else None
+            return D._assemble_spk4(100, 160, 1, b"",
+                                    "text5" if vis == "combo" else vis,
+                                    D._draw_skip_for("text5", None), sb=sb,
                                     wave_table=bank, fm=fm, org=org,
                                     stream_at=stream_at, wavetbl_at=bank_at,
-                                    sbbuf_at=buf_at)
+                                    sbbuf_at=buf_at, vislist=vislist)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
         return D._assemble(1193, 1, 1, sil_bytes, b"", vis,
@@ -1408,8 +1413,8 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_mtitle", " RCPLAY 1.2 - RetroComputerist ")
     strz("s_msys", " SYSTEM ")
     strz("s_mark", "\x10")                            # CP437 ► pointer
-    strz("s_keys", "\x18\x19 select  ENTER play  S settings  ESC quit  "
-         "mouse: click twice = play")
+    strz("s_keys", "\x18\x19 select  ENTER play  S settings  ESC quit   "
+         "in play: V cycles display, click/key stops")
     strz("s_settitle", "RCPLAY SETTINGS")
     strz("s_lt", "T)  target  :")
     strz("s_le", "E)  engine  :")

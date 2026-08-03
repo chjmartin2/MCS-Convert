@@ -2144,6 +2144,47 @@ def _emit_mouse_quit(a: "_Asm", dest: str, tag: str) -> None:
     a.label(skip)
 
 
+def _emit_viz_dispatch_fg(a: "_Asm") -> None:
+    """One-body foreground: call the CURRENT drawframe (via the viz_df pointer),
+    blit, then poll. The V key cycles the display LIVE -- the audio ISR keeps
+    running, so the switch is seamless. A mouse click or any other key stops.
+    Increment 1 cycles text5 <-> none (both text mode 3, so no video-mode
+    switch); the pointer + cur_viz machinery is what later displays plug into."""
+    # startup: honour the loaded initial display (cur_viz; 0 = text5, 1 = none)
+    a.db(0xA0).abs16("cur_viz").db(0x08, 0xC0)       # al = cur_viz; test
+    a.db(0x74).rel8("vd_loop")                       # 0 -> text5 (viz_df baked)
+    a.db(0xC7, 0x06).abs16("viz_df").abs16("noop_df")   # else start on none
+    a.db(0xE8).rel16("vd_clear")                     # blank the back buffer
+    a.label("vd_loop")
+    a.db(0xFF, 0x16).abs16("viz_df")                 # call [viz_df] (draw a frame)
+    a.db(0xBA, 0xDA, 0x03)                           # dx = 0x3DA (CRTC status)
+    a.label("vd_vs1"); a.db(0xEC).db(0xA8, 0x08).db(0x75).rel8("vd_vs1")
+    a.label("vd_vs2"); a.db(0xEC).db(0xA8, 0x08).db(0x74).rel8("vd_vs2")
+    a.db(0xE8).rel16("blit")                         # back buffer -> screen
+    _emit_mouse_quit(a, "vd_stop", "vd")             # a click stops
+    a.db(0xB4, 0x01).db(0xCD, 0x16)                  # key waiting?
+    a.db(0x74).rel8("vd_loop")                       # none -> keep drawing
+    a.db(0x30, 0xE4).db(0xCD, 0x16)                  # read the key -> al
+    a.db(0x24, 0xDF).db(0x3C, ord("V"))             # V (cycle)?
+    a.db(0x74).rel8("vd_cyc")
+    a.db(0xE9).rel16("vd_stop")                      # any other key stops
+    a.label("vd_cyc")
+    a.db(0x80, 0x36).abs16("cur_viz").db(0x01)       # xor byte[cur_viz],1 (toggle)
+    a.db(0x74).rel8("vd_t5")                         # -> 0 = text5
+    a.db(0xC7, 0x06).abs16("viz_df").abs16("noop_df")   # -> 1 = none
+    a.db(0xE8).rel16("vd_clear")
+    a.db(0xE9).rel16("vd_loop")
+    a.label("vd_t5")
+    a.db(0xC7, 0x06).abs16("viz_df").abs16("drawframe")
+    a.db(0xE9).rel16("vd_loop")
+    a.label("vd_clear")                              # blank the back buffer (none)
+    a.db(0xA1).abs16("bufseg").db(0x8E, 0xC0)        # es = bufseg
+    a.db(0xB8, 0x20, 0x07).db(0x31, 0xFF)            # ax = blank cell; di = 0
+    a.db(0xB9, 0xD0, 0x07).db(0xF3, 0xAB)            # cx = 2000; rep stosw
+    a.db(0xC3)
+    a.label("vd_stop")                               # (fall through to teardown)
+
+
 def _emit_draw_wait(a: "_Asm", draw_skip: int) -> None:
     """Foreground scope loop (label 'wait'): render the frame off-screen, wait
     `draw_skip` vertical retraces (the throttle -- 1 = every frame/60 fps, higher
@@ -2884,7 +2925,8 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
                    wave: str = "square", fm: bool = False, org: int = 0x100,
                    stream_at: Optional[int] = None,
                    wavetbl_at: Optional[int] = None,
-                   sbbuf_at: Optional[int] = None) -> bytes:
+                   sbbuf_at: Optional[int] = None,
+                   vislist: Optional[list] = None) -> bytes:
     """The 4-voice software-mixed PC-speaker engine. PIT ch0 fires the ISR at Fs;
     each interrupt it advances the phase accumulators (3 squares + an LFSR noise
     voice), delta-sigma modulates the summed bits to the speaker, and every
@@ -2895,7 +2937,17 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     (a pulse-density DAC) instead of our direct data-bit level. `vis` picks the display: a live text-mode scope
     (drawframe/blit), the 'static' full-song CGA poster (drawn once, zero runtime
     cost -- the XT answer), or nothing. Auto-repeats; a keypress restores and exits.
-    `org`/`stream_at` place the body inside RCPLAY.COM (see _assemble)."""
+    `org`/`stream_at` place the body inside RCPLAY.COM (see _assemble).
+
+    ONE-BODY viz dispatch: with `vislist` the body compiles several displays
+    and switches between them LIVE (the V key) while the audio ISR keeps
+    running -- no restart, no separate per-display body. Increment 1 ships
+    [text5, none] (both text mode 3, so no video-mode switch yet); more
+    displays layer into the same viztab. Standalone .COMs pass vis=<one> and
+    are byte-identical to before."""
+    multi = bool(vislist)
+    if multi:
+        vis = vislist[0]
     a = _Asm(org)
     static = vis == "static"
     # the "real" oscilloscope shows the ACTUAL mixed output; only possible where
@@ -2958,7 +3010,9 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xE6, _PIT_CH0).db(0x88, 0xE0).db(0xE6, _PIT_CH0)
     a.db(0xFB)                                        # sti
     # ---- foreground: a live scope redraws; static/none just wait for a key -----
-    if vis and not static:
+    if multi:
+        _emit_viz_dispatch_fg(a)                      # V cycles the display live
+    elif vis and not static:
         _emit_draw_wait(a, draw_skip)
     else:
         # hlt (sleep until an IRQ; a tight spin on a fast CPU / DOSBox cycles=max
@@ -3136,7 +3190,10 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.label("isr_eoi")
         a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
         a.db(0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)      # pop si,dx,cx,bx,ax; iret
-    if not static:                                   # the static poster needs no renderer
+    if multi:                                        # all dispatched renderers
+        _emit_scope_code(a, "text5", False)           # text5 defines drawframe+blit
+        a.label("noop_df"); a.db(0xC3)                # "none": draw nothing (ret)
+    elif not static:                                 # the static poster needs no renderer
         _emit_scope_code(a, vis, real_scope)          # scope renderers (shared)
     # ---- variables + data ------------------------------------------------------
     a.label("old_off"); a.db(0x00, 0x00)
@@ -3185,6 +3242,9 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.label("poster"); a.bytes(poster)               # the baked 320x200x4 song picture
     else:
         _emit_scope_vars(a, vis, wave)                # shared + per-vis draw state
+    if multi:                                        # viz dispatch state
+        a.label("cur_viz"); a.db(0x00)               # 0 text5 / 1 none (loader patches)
+        a.label("viz_df"); a.abs16("drawframe")      # current drawframe pointer
     if stream_at is None:
         a.label("stream"); a.bytes(stream)
     else:
