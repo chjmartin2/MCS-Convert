@@ -1013,6 +1013,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
     a.db(0x05).abs16("t_vid2").db(0x89, 0xC6)
     a.db(0xC3)
+    a.label("vstr_s")                                # al -> si (speed classes)
+    a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
+    a.db(0x05).abs16("t_speed").db(0x89, 0xC6)
+    a.db(0xC3)
     a.label("vstr_p")                                # al -> si (tandy ports)
     a.db(0xB4, 0x00).db(0xB2, 0x06).db(0xF6, 0xE2)
     a.db(0x05).abs16("t_tps").db(0x89, 0xC6)
@@ -1069,7 +1073,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _puts_at(a, "s_ccpu", 21, 2, 0x17)
     a.db(0xA0).abs16("cpu_t").db(0xE8).rel16("vstr_c")
     _val(21, 6, 0x1F)
-    a.db(0xBE).abs16("b_mhz")
+    a.db(0xA0).abs16("speed_t").db(0xE8).rel16("vstr_s")
     _val(21, 14, 0x1F)
     _puts_at(a, "s_cvid", 21, 24, 0x17)
     a.db(0xA0).abs16("vid_t").db(0xE8).rel16("vstr_d")
@@ -1215,25 +1219,23 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xC6, 0x06).abs16("cpu_t").db(0x03)         # 386+
     a.label("dt_cd")
     a.db(0x9D)                                       # popf
-    # speed: PIT-timed loop -> cal_val (engine AUTO reads it) + the MHz label.
-    # 8088-equivalent MHz*10 = 715500/elapsed (calibrated: ~15000 ticks on a
-    # 4.77 MHz 8088); 32-bit dividend, elapsed clamped so the div can't fault.
+    # speed: a PIT-timed loop -> cal_val (engine AUTO reads it) quantized to a
+    # relative INDEX. An absolute MHz reading can't be right for both real
+    # silicon and DOSBox's instruction model (DOSBox 4.77 read ~2 MHz), so we
+    # report a class: elapsed ticks fall as the CPU gets faster.
+    #   >=9000  SLOW (XT 8088/86)   3000..9000 MEDIUM (286)
+    #   700..3000 FAST (386)        <700  VERY FAST (486+/DOSBox-max)
     _emit_calibrate(a)                               # AX = elapsed PIT ticks
     a.db(0xA3).abs16("cal_val")
-    a.db(0x3D).bytes(_w(12)).db(0x73, 0x03)          # clamp: quotient <= 59625
-    a.db(0xB8).bytes(_w(12))
-    a.db(0x89, 0xC3)                                 # bx = elapsed
-    a.db(0xBA).bytes(_w(0x000A)).db(0xB8).bytes(_w(0xEAEC))   # dx:ax = 715500
-    a.db(0xF7, 0xF3)                                 # div bx -> ax = MHz*10
-    a.db(0x3D).bytes(_w(999)).db(0x76, 0x03)         # display cap 99.9
-    a.db(0xB8).bytes(_w(999))
-    a.db(0x31, 0xD2).db(0xBB).bytes(_w(10)).db(0xF7, 0xF3)    # /10: dx=frac
-    a.db(0x80, 0xC2, 0x30).db(0x88, 0x16).abs16("b_mhz", 3)   # '.d'
-    a.db(0x31, 0xD2).db(0xF7, 0xF3)                  # /10: dx=ones, ax=tens
-    a.db(0x80, 0xC2, 0x30).db(0x88, 0x16).abs16("b_mhz", 1)
-    a.db(0x04, 0x30)                                 # tens: '0'+n, blank if 0
-    a.db(0x3C, 0x30).db(0x75, 0x02).db(0xB0, 0x20)
-    a.db(0xA2).abs16("b_mhz")
+    a.db(0xB3, 0x00)                                 # bl = index (VERY FAST)
+    a.db(0x3D).bytes(_w(700)).db(0x72).rel8("sp_i")
+    a.db(0xB3, 0x01)                                 # FAST
+    a.db(0x3D).bytes(_w(3000)).db(0x72).rel8("sp_i")
+    a.db(0xB3, 0x02)                                 # MEDIUM
+    a.db(0x3D).bytes(_w(9000)).db(0x72).rel8("sp_i")
+    a.db(0xB3, 0x03)                                 # SLOW
+    a.label("sp_i")
+    a.db(0x88, 0x1E).abs16("speed_t")
     # Tandy 1000: BIOS signature byte F000:C000 = 0x21 (+ PC model byte FF)
     a.db(0xB8).bytes(_w(0xF000)).db(0x8E, 0xC0)      # es = 0xF000
     a.db(0x26, 0x80, 0x3E).bytes(_w(0xC000)).db(0x21)
@@ -1421,13 +1423,14 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_copl", "OPL2")
     strz("s_yes", "YES")
     strz("s_no2", "--")
-    a.label("b_mhz")
-    a.bytes(b"--.- MHZ\x00")                         # digits patched at startup
     a.label("b_sbver")
     a.bytes(b"0.0 @220\x00")                         # DSP version patched
     a.label("t_cpu")                                 # 8-byte slots
     for v in ("8088/86", "V20/V30", "80286", "386+"):
         a.bytes(v.encode("ascii").ljust(7, b"\x20") + b"\x00")
+    a.label("t_speed")                               # 6-byte slots (index 0=fast)
+    for v in ("VFAST", "FAST", "MED", "SLOW"):
+        a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
     a.label("t_vid2")                                # 6-byte slots
     for v in ("TEXT", "CGA", "TANDY", "EGA", "VGA"):
         a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
@@ -1461,6 +1464,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
 
     a.label("handle"); a.db(0, 0)
     a.label("cal_val"); a.db(0, 0)                   # startup PIT calibration
+    a.label("speed_t"); a.db(0)                      # 0 VFAST 1 FAST 2 MED 3 SLOW
     a.label("cpu_t"); a.db(0)                        # 0 8088/86 1 V20 2 286 3 386+
     a.label("vid_t"); a.db(0)                        # 0 TEXT 1 CGA 2 TANDY 3 EGA 4 VGA
     a.label("tandy_hw"); a.db(0)

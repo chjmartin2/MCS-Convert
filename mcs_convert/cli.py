@@ -326,9 +326,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "when given (advanced)")
     p_conv.add_argument("--subsong", type=int, default=None, help="1-based subsong index")
     p_conv.add_argument("--percussion", choices=("clicks", "pitched", "drop"),
-                        default="clicks",
-                        help="drum-note handling: synthesize clicks (default), "
-                             "play written pitches, or drop them")
+                        default="pitched",
+                        help="drum-note handling: play written pitches (default), "
+                             "synthesize two-tone clicks, or drop them")
     p_conv.add_argument("--drum-sound",
                         choices=("auto", "low bass", "hi-hat", "block"),
                         default="auto",

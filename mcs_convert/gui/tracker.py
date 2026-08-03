@@ -1223,7 +1223,7 @@ class _ImportDialog(tk.Toplevel):
             r += 1
         tk.Label(self, text="Percussion", bg=BG, fg=FG, font=FONT).grid(
             row=r, column=0, sticky="w", padx=8)
-        self.v_perc = tk.StringVar(value="two-tone clicks")
+        self.v_perc = tk.StringVar(value="as written (pitched)")
         ttk.Combobox(self, textvariable=self.v_perc, width=18, state="readonly",
                      values=list(self._PERC)).grid(row=r, column=1, sticky="w")
         r += 1

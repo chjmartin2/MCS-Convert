@@ -391,11 +391,16 @@ class ExportDialog(tk.Toplevel):
             # the TRUEST preview: encode the actual .MCS bytes and play the
             # round-trip — the notation view draws from the same records.
             from ..mcs import reader as R
+            arp = "arpeggiated" in label
             try:
-                data = self._build_mcs()
+                data = self._build_mcs(arp=arp)
                 song = R.parse_bytes(data)
                 staves = R.split_staves(R.parse_records(data))
-            except Exception:                         # fall back to the reduction
+            except Exception as exc:                  # surface it (was silent:
+                import traceback                      # a swallowed encode error
+                traceback.print_exc()                 # showed as "no song")
+                self.status.configure(
+                    text=f"MCS notation preview failed: {exc}")
                 song = self._reduced()
         else:
             song = self._reduced()

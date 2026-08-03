@@ -420,9 +420,10 @@ def test_channel_stats_flag_percussion():
 def test_noise_only_samples_become_clicks():
     # A channel playing a noise-only sample (tone mixer muted in the sample
     # table) is AY percussion; MCS has no noise, so each hit becomes a single
-    # 1-tick click at a register extreme. Default "auto" is two-tone: a
+    # 1-tick click at a register extreme. "clicks"+auto is two-tone: a
     # pure-noise sample is a BRIGHT hit -> hi-hat E7 (100). One note per hit.
-    song, _ = parse_pt3(_build_pt3(drum_sample=True))
+    # (The import default is now "pitched"; clicks is opt-in.)
+    song, _ = parse_pt3(_build_pt3(drum_sample=True), percussion="clicks")
     c = {t.name: t for t in song.tracks}["AY C"]
     assert c.meta["drum_notes"] == 2
     hits = [(n.start_tick, n.duration_ticks, n.midi_note) for n in c.notes]
@@ -431,7 +432,8 @@ def test_noise_only_samples_become_clicks():
     # fixed choices ignore the two-tone split: one note per hit at the chosen
     # pitch — wood block D4 (62), low bass B2 (47), hi-hat E7 (100).
     for sound, pitch in (("block", 62), ("low bass", 47), ("hi-hat", 100)):
-        s, _ = parse_pt3(_build_pt3(drum_sample=True), drum_sound=sound)
+        s, _ = parse_pt3(_build_pt3(drum_sample=True), percussion="clicks",
+                         drum_sound=sound)
         cb = {t.name: t for t in s.tracks}["AY C"]
         assert [(n.duration_ticks, n.midi_note) for n in cb.notes] == [(1, pitch), (1, pitch)]
         assert all(n.percussive for n in cb.notes)
@@ -444,7 +446,7 @@ def test_percussion_modes():
     # clicks (default auto): one 1-tick hi-hat (E7) per hit; pitched: written
     # pitches, full durations; drop: drum notes silenced, melodic untouched.
     mod = _build_pt3(drum_sample=True)
-    clicks, _ = parse_pt3(mod)
+    clicks, _ = parse_pt3(mod, percussion="clicks")
     pitched, _ = parse_pt3(mod, percussion="pitched")
     dropped, _ = parse_pt3(mod, percussion="drop")
 
@@ -475,8 +477,10 @@ def test_auto_two_tone_splits_bright_and_dark_drums():
     # "auto" reads a drum sample's character: a pure-noise sample is a BRIGHT
     # hit -> hi-hat E7 (100); a tone+noise sample has a pitched body -> a DARK
     # kick -> low bass B2 (47). Same split idea as the NES noise-period two-tone.
-    bright, _ = parse_pt3(_build_pt3(drum_sample=True))     # pure noise
-    dark, _ = parse_pt3(_build_pt3(drum_tonal=True))        # tone + noise
+    bright, _ = parse_pt3(_build_pt3(drum_sample=True),     # pure noise
+                          percussion="clicks")
+    dark, _ = parse_pt3(_build_pt3(drum_tonal=True),        # tone + noise
+                        percussion="clicks")
     bc = {t.name: t for t in bright.tracks}["AY C"]
     dc = {t.name: t for t in dark.tracks}["AY C"]
     assert {n.midi_note for n in bc.notes} == {100}         # hi-hat

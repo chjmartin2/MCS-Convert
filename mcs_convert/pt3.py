@@ -284,7 +284,7 @@ def _sample_audible_ticks(data: bytes, idx: int, ticks_per_row: int,
     return max(1, -(-frames * ticks_per_row // delay))     # ceil
 
 
-def parse_pt3(data: bytes, percussion: str = "clicks",
+def parse_pt3(data: bytes, percussion: str = "pitched",
               drum_sound: str = "auto",
               shape_durations: bool = False,
               grid: Optional[Tuple[int, int]] = None) -> Tuple[Song, int]:
