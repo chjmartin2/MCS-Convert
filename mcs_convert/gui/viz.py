@@ -633,7 +633,8 @@ class DosVizWindow:
                 ly = lv_ * vh
                 c.create_line(x - r * 2.2, ly, x + r * 2.2, ly, fill=ink)
         elif kind == "rest":
-            glyph = ("𝄾", "𝄽", "𝄼", "𝄼", "𝄻", "𝄻")[min(5, val)]
+            # val indexes _NOTE_TICKS: 0=32nd .. 5=whole, same scale as notes
+            glyph = ("𝅀", "𝄿", "𝄾", "𝄽", "𝄼", "𝄻")[min(5, val)]
             c.create_text(x, y, text=glyph, fill=ink, font=("Times", int(vh * 3)))
         elif sym == R.SYM_SHARP:
             c.create_text(x, y, text="♯", fill=ink, font=("Times", int(vh * 2.4)))
