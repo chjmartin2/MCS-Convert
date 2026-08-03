@@ -2289,7 +2289,8 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
               stream: bytes, vis: str = "", draw_skip: int = 1,
               wave: str = "square", org: int = 0x100,
               stream_at: Optional[int] = None,
-              tandy_port: int = _SN76489) -> bytes:
+              tandy_port: int = _SN76489,
+              vislist: Optional[list] = None) -> bytes:
     """The engine: (optionally set a graphics/text video mode), install the timer
     ISR, run — waiting for a key or redrawing the scopes — then tear down.
     Followed by the silence record and per-sub-tick event stream. `vis` is "",
@@ -2304,7 +2305,16 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     `org`/`stream_at` support RCPLAY.COM's embedded-engine layout: the body is
     assembled at an arbitrary origin with the stream label pointed at a shared
     heap the loader fills at run time (the loader also pokes the `imm_*`-labeled
-    immediates -- total, divider -- for the loaded song)."""
+    immediates -- total, divider -- for the loaded song).
+
+    `vislist` turns on the same ONE-BODY viz dispatch as _assemble_spk4: the
+    body compiles several displays and the V key cycles them LIVE (the audio
+    ISR keeps running). Reuses the shared, engine-agnostic renderers -- the
+    Tandy/1-voice ISR fills viz[]/strike[] exactly like the 4-voice one, so
+    text5/vu/vga/none all work here too."""
+    multi = bool(vislist)
+    if multi:
+        vis = vislist[0]
     a = _Asm(org)
     if vis:
         # VU is a TEXT renderer: it must get mode 3, not fall through to Tandy
@@ -2344,7 +2354,9 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xBE).abs16("silence").db(0xE8).rel16("playrec")    # silence the chip now
     a.db(0xFB)                                       # sti
     # ---- main loop: redraw scopes (vis) or just wait, until a key ----------
-    if vis:
+    if multi:
+        _emit_viz_dispatch_fg(a, len(vislist))       # V cycles the display live
+    elif vis:
         _emit_draw_wait(a, draw_skip)
     else:
         a.label("wait")
@@ -2433,7 +2445,10 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xB0, 0x20).db(0xE6, 0x20)                  # mov al,0x20 ; out 0x20,al (EOI)
     a.db(0x07, 0x1F, 0x5F, 0x5E, 0x5A, 0x59, 0x58)   # pop es,ds,di,si,dx,cx,ax
     a.db(0xCF)                                       # iret
-    _emit_scope_code(a, vis)                          # scope renderers (shared)
+    if multi:                                        # all dispatched renderers
+        _emit_combo_code(a, vislist)
+    elif vis:
+        _emit_scope_code(a, vis)                      # scope renderers (shared)
     # ---- variables ----------------------------------------------------------
     a.label("old_off"); a.db(0x00, 0x00)
     a.label("old_seg"); a.db(0x00, 0x00)
@@ -2445,7 +2460,10 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.label("subcount"); a.db(subdiv & 0xFF)
     a.label("viz"); a.db(0x00, 0x00, 0x00, 0x00)     # per-channel scope periods
     a.label("strike"); a.db(0x00, 0x00, 0x00, 0x00)  # per-channel note-on latch (VU)
-    _emit_scope_vars(a, vis, wave)                    # shared + per-vis draw state
+    if multi:                                        # dispatch: union of viz state
+        _emit_combo_vars(a, vislist, wave)
+    else:
+        _emit_scope_vars(a, vis, wave)                # shared + per-vis draw state
     # ---- appended data ------------------------------------------------------
     a.label("silence"); a.bytes(silence)
     if stream_at is None:

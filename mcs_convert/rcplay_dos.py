@@ -105,9 +105,9 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
           ("4voice", "combo", False, False, False),  # 1 T5 (MLT-TEXT + none, V-cycle)
           ("4voice", "vga", False, False, False),    # 2 VGA
           ("4voice", "vu", False, False, False),     # 3 VU4
-          ("tandy", "text3", False, False, False),   # 4 TAN
+          ("tandy", "combo", False, False, False),   # 4 TAN (MLT-TEXT+VU+VGA+none)
           ("tandy", "vu", False, False, False),      # 5 TANVU
-          ("1voice", "text2", False, False, False),  # 6 PC1
+          ("1voice", "combo", False, False, False),  # 6 PC1 (MLT-TEXT+VU+VGA+none)
           ("1voice", "vu", False, False, False),     # 7 PC1VU
           ("4voice", "text5", False, True, False),   # 8 SBDAC (default display)
           ("4voice", "text5", False, True, True),    # 9 SBFM
@@ -156,9 +156,14 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
                                     sbbuf_at=buf_at, vislist=vislist)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
-        return D._assemble(1193, 1, 1, sil_bytes, b"", vis,
-                           D._draw_skip_for(vis, None), org=org,
-                           stream_at=stream_at)
+        # tandy/1-voice cycle MLT-TEXT/VU/none (VGA is pointless on a Tandy --
+        # no VGA hardware -- and niche on the 1-voice speaker, and it's the
+        # heaviest renderer, so leave it to the 4-voice combo)
+        vislist = ["text5", "vu", "none"] if vis == "combo" else None
+        return D._assemble(1193, 1, 1, sil_bytes, b"",
+                           "text5" if vis == "combo" else vis,
+                           D._draw_skip_for("text5", None), org=org,
+                           stream_at=stream_at, vislist=vislist)
     finally:
         _Asm.resolve = real
 
@@ -506,19 +511,19 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xE9).rel16("go_fg")                        # slow CPU -> foreground
     a.db(0xE9).rel16("go_isr")
 
-    a.label("go_tandy")                              # VU display works here too
-    a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
-    _je_far(a, "go_tanvu")
-    _emit_patch_nodraw(a, labels[TAN])               # NONE: blank the scope
+    a.label("go_tandy")                              # combo: V cycles the display
+    a.db(0x80, 0x3E).abs16("v_viz").db(0x06)         # explicit VU -> standalone
+    _je_far(a, "go_tanvu")                            # (keeps that body reachable)
     _emit_patch_tport(a, labels[TAN])                # configured SN76489 port
+    _emit_patch_curviz(a, labels[TAN], ["text5", "vu", "none"])
     _emit_patch_pv(a, labels[TAN], orgs[TAN])
     a.label("go_tanvu")
     _emit_patch_tport(a, labels[TANVU])
     _emit_patch_pv(a, labels[TANVU], orgs[TANVU])
-    a.label("go_1voice")
+    a.label("go_1voice")                             # combo: V cycles the display
     a.db(0x80, 0x3E).abs16("v_viz").db(0x06)
     _je_far(a, "go_1vvu")
-    _emit_patch_nodraw(a, labels[PC1])
+    _emit_patch_curviz(a, labels[PC1], ["text5", "vu", "none"])
     _emit_patch_pv(a, labels[PC1], orgs[PC1])
     a.label("go_1vvu")
     _emit_patch_pv(a, labels[PC1VU], orgs[PC1VU])
@@ -1635,6 +1640,23 @@ def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
     a.db(0x29, 0xD0)                                 # al = time constant
     a.db(0xA2).bytes(_w(lab["imm_sbtc"]))
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # jmp engine
+
+
+def _emit_patch_curviz(a: _Asm, lab: dict, vislist: list) -> None:
+    """Set a combo body's initial display (cur_viz) from the chosen v_viz, so
+    the browser's DISPLAY selection picks where the V-cycle STARTS. The slot
+    index is looked up in THIS combo's vislist (a display it lacks maps to 0),
+    so the index is always in range for the viztab."""
+    def slot(name):
+        return vislist.index(name) if name in vislist else 0
+    a.db(0xB0, slot("text5"))                        # default (MLT-TEXT)
+    a.db(0x80, 0x3E).abs16("v_viz").db(0x06)         # VU?
+    a.db(0x75, 0x02).db(0xB0, slot("vu"))
+    a.db(0x80, 0x3E).abs16("v_viz").db(0x08)         # VGA?
+    a.db(0x75, 0x02).db(0xB0, slot("vga"))
+    a.db(0x80, 0x3E).abs16("v_viz").db(0x09)         # none?
+    a.db(0x75, 0x02).db(0xB0, slot("none"))
+    a.db(0xA2).bytes(_w(lab["cur_viz"]))             # cur_viz = al
 
 
 def _emit_gate_vga(a: _Asm, lab: dict) -> None:

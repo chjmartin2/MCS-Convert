@@ -32,7 +32,10 @@ def _labels_and_orgs():
 
 def test_rcplay_builds_and_is_com_sized():
     com = RP.build_rcplay()
-    assert 20 * 1024 < len(com) < 40 * 1024           # loader + 11 engines
+    # loader + 11 engines, three of which are live-cycle combos (each embeds
+    # the text5/vu[/vga] renderer set -- they bind to their body's state, so
+    # the code can't be shared across bodies); must still fit one .COM segment
+    assert 20 * 1024 < len(com) < 56 * 1024
     # streams load FAR (CS+0x2000, up to top of conventional memory), so the
     # .COM segment only has to hold the code itself
     assert len(com) < 0xFF00
