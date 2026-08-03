@@ -3213,14 +3213,17 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0xB0, 0x00).db(0xE6, _PIT_CMD)              # latch ch0
     a.db(0xE4, 0x40).db(0x88, 0xC1).db(0xE4, 0x40).db(0x88, 0xC5)   # cx = C1
     a.db(0x58).db(0x29, 0xC8)                        # pop ax (C0); sub ax,cx (elapsed)
-    # scale256 = (elapsed << 8) / elapsed_ref  (fixed-point ref_Fs / actual_Fs * 256)
-    a.db(0x88, 0xE2).db(0xB6, 0x00)                  # mov dl,ah; mov dh,0
-    a.db(0x88, 0xC4).db(0x30, 0xC0)                  # mov ah,al; xor al,al  (DX:AX = elapsed<<8)
+    # Keep the RAW ratio (elapsed, reference): each event scales its increment
+    # as inc * elapsed / reference in 32-bit math -- EXACT to one increment
+    # unit at any CPU speed. (The old pre-divided 8.8 "scale256" truncated to
+    # an integer; on a fast machine the true scale is a small number like 3.4
+    # or 11.3, and the truncation detuned the whole song by up to several
+    # percent -- a different amount at each mix rate.)
+    a.db(0x09, 0xC0).db(0x75, 0x03).db(0xB8, 0x01, 0x00)   # elapsed floor 1
+    a.db(0xA3).abs16("cal_el")                       # measured window
     a.db(0xB9)                                       # mov cx, elapsed_ref
     a.label("imm_calref"); a.bytes(_w(elapsed_ref))
-    a.db(0xF7, 0xF1)                                 # div cx  (AX = scale256)
-    a.db(0x09, 0xC0).db(0x75, 0x03).db(0xB8, 0x01, 0x00)   # or ax,ax; jnz +3; mov ax,1
-    a.db(0xA3).abs16("scale256")                     # [scale256] = ax
+    a.db(0x89, 0x0E).abs16("cal_rf")                 # reference window
     # ---- install the sub-tick tempo ISR + clock, then fall into the loop -------
     a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # es=0
     a.db(0x26, 0xC7, 0x06, 0x20, 0x00).abs16("tisr")  # [es:0x20] = tempo ISR
@@ -3258,8 +3261,13 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0x8A, 0x04).db(0x24, 0x0F)                  # mov al,[si]; and al,0x0F (voice)
     a.db(0x88, 0xC3).db(0x30, 0xFF).db(0xD1, 0xE3)   # mov bl,al; xor bh,bh; shl bx,1
     a.db(0x8B, 0x44, 0x01)                           # mov ax,[si+1] (raw increment)
-    a.db(0xF7, 0x26).abs16("scale256")               # mul word[scale256] -> DX:AX
-    a.db(0x88, 0xE0).db(0x88, 0xD4)                  # mov al,ah; mov ah,dl  (>>8 = scaled)
+    a.db(0x51)                                       # push cx (record counter)
+    a.db(0xF7, 0x26).abs16("cal_el")                 # dx:ax = inc * elapsed
+    a.db(0x8B, 0x0E).abs16("cal_rf")                 # cx = reference window
+    a.db(0x39, 0xCA).db(0x72, 0x05)                  # quotient fits? (dx < cx)
+    a.db(0xB8).bytes(_w(0xFFFF)).db(0xEB, 0x02)      # no: clamp (aliasing pitch)
+    a.db(0xF7, 0xF1)                                 # div cx = the exact inc
+    a.db(0x59)                                       # pop cx
     a.db(0x8B, 0xBF).abs16("incaddr")                # mov di,[bx+incaddr]
     a.db(0x89, 0x05)                                 # mov [di],ax  (self-modify the loop)
     a.db(0x83, 0xC6, 0x04)                           # add si,4 (next change record)
@@ -3292,7 +3300,8 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.label("base61"); a.db(0x00)
     a.label("streamptr"); a.db(0x00, 0x00)
     a.label("ticksleft"); a.db(0x00, 0x00)
-    a.label("scale256"); a.bytes(_w(256))            # increment scale (256 = identity)
+    a.label("cal_el"); a.bytes(_w(1))                # measured cal window
+    a.label("cal_rf"); a.bytes(_w(1))                # reference cal window
     a.label("nlfsr"); a.bytes(_w(_NOISE_SEED))       # noise LFSR state (nonzero)
     a.label("incaddr")                               # voice -> address of its self-mod inc
     a.abs16("fginc0"); a.abs16("fginc1"); a.abs16("fginc2"); a.abs16("fgninc")

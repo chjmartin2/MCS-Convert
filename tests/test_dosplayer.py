@@ -629,10 +629,13 @@ def test_foreground_calibrates_loop_speed_so_pitch_is_cpu_independent():
     assert b"\x34\xE6\x43" in fg
     # ...and later back to mode 3 for the tempo clock (0x36 -> 0x43)
     assert b"\x36\xE6\x43" in fg
-    # a 32/16 divide (div cx) turns the elapsed count into the scale...
-    assert b"\xF7\xF1" in fg                          # div cx
-    # ...and the tempo ISR multiplies each raw increment by it (mul word[scale])
-    assert b"\xF7\x26" in fg                          # mul word ptr [scale256]
+    # the tempo ISR scales each raw increment by the EXACT measured ratio:
+    # inc * elapsed (mul) / reference (div cx) in 32-bit -- no pre-divided
+    # integer scale (that truncation detuned fast machines by whole percents,
+    # differently at each mix rate)
+    assert b"\xF7\x26" in fg                          # mul word ptr [cal_el]
+    assert b"\xF7\xF1" in fg                          # div cx (cal_rf)
+    assert b"\x39\xCA\x72\x05" in fg                  # overflow guard (cmp dx,cx)
 
     # the calibration loop and the playback loop are byte-identical bodies, so
     # the measurement reflects the real per-sample cost. Only the back-edge

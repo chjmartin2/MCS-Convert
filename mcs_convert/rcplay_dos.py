@@ -686,8 +686,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("cyc_r")
     a.db(0xA0).abs16("v_rate").db(0xFE, 0xC0)        # rate: AUTO/8/12/16/22/
     a.db(0x3C, 0x07).db(0x72, 0x02).db(0xB0, 0x00)   # 33/44K (33/44 push the
-    a.db(0xA2).abs16("v_rate")                       # speaker's delta-sigma
-    a.db(0xC3)                                       # carrier ultrasonic)
+    a.db(0x3C, 0x05).db(0x72).rel8("cr_k")           # speaker's delta-sigma
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))   # carrier
+    a.db(0x76).rel8("cr_k")                          # ultrasonic -- but a slow
+    a.db(0xB0, 0x00)                                 # CPU can't mix that fast:
+    a.label("cr_k")                                  # hide them (wrap to AUTO)
+    a.db(0xA2).abs16("v_rate")
+    a.db(0xC3)
     a.label("cyc_v")                                 # display: 0>5>6>8>9>0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
