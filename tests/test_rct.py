@@ -80,8 +80,11 @@ def test_validation_rejects_garbage():
     s.speed = 0
     with pytest.raises(ValueError):
         R.write_rct(s)
-    with pytest.raises(ValueError):                   # PERF over the DOS cap
-        R.make_perf(R.PERF_4VOICE, 100, 160, 60000, b"\x00" * (51 * 1024))
+    with pytest.raises(ValueError):                   # PERF past conventional
+        R.make_perf(R.PERF_4VOICE, 100, 160, 60000,   # memory (~448 KB)
+                    b"\x00" * (449 * 1024))
+    with pytest.raises(ValueError):                   # 16-bit tick counter
+        R.make_perf(R.PERF_4VOICE, 100, 160, 70000, b"\x00" * 64)
 
 
 def test_channel_kinds_follow_mode():

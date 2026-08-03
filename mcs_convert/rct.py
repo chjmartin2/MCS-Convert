@@ -50,7 +50,10 @@ FX_LETTERS = "-A1234VCDOFB"      # index by fx number; '-' = none
 NOTE_OFF = 97                    # cell note value for === (key off)
 NOTE_MAX = 96                    # 1..96 = C-0..B-7 (midi = note + 11)
 
-_MAX_STREAM = 50 * 1024          # PERF cap: must fit RCPLAY.COM's one segment
+_MAX_STREAM = 448 * 1024         # PERF cap: RCPLAY loads streams into FAR
+#                                  memory (CS+128 KB up to the top of the
+#                                  conventional 640 KB), so the bound is what a
+#                                  worst-case DOS box can actually hold
 
 
 def note_to_midi(note: int) -> int:
@@ -284,8 +287,12 @@ def make_perf(target: int, divider: int, samps_per_sub: int, total_subs: int,
         raise ValueError(f"unknown PERF stream version {version}")
     if len(stream) > _MAX_STREAM:
         raise ValueError(
-            f"PERF stream is {len(stream)} bytes — past the ~50 KB DOS player "
-            f"cap. Shorten the song or reduce the mixing rate.")
+            f"PERF stream is {len(stream)} bytes — past the ~448 KB DOS "
+            f"conventional-memory bound. Shorten the song.")
+    if total_subs > 0xFFFF:
+        raise ValueError(
+            f"song is {total_subs} sub-ticks long — the DOS player's tick "
+            f"counter is 16-bit (~18 minutes at typical tempos). Shorten it.")
     return (bytes([target, version]) +
             struct.pack("<HHH", divider, samps_per_sub, total_subs) +
             bytes([1 if viz else 0, 0, 0, 0]) +

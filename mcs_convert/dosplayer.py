@@ -2185,6 +2185,14 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0x26, 0xC7, 0x06, 0x20, 0x00).abs16("isr")  # mov word[es:0x20], isr
     a.db(0x26, 0x8C, 0x0E, 0x22, 0x00)               # mov [es:0x22], cs
     a.db(0xB8).abs16("stream").db(0xA3).abs16("streamptr")   # mov ax,stream;mov[streamptr],ax
+    # stream segment: 0 baked = the stream lives in this body (use CS, the
+    # standalone .COM case); RCPLAY patches imm_sseg with the far segment its
+    # loader put the stream in -- streams then span all conventional memory
+    a.db(0xB8)
+    a.label("imm_sseg"); a.bytes(_w(0))
+    a.db(0x09, 0xC0).db(0x75, 0x02).db(0x8C, 0xC8)   # 0 -> mov ax,cs
+    a.db(0xA3).abs16("sseg0")                        # rewind target...
+    a.db(0xA3).abs16("sseg")                         # ...and the live segment
     a.db(0xB8)                                       # mov ax, total_ticks
     a.label("imm_total_a"); a.bytes(struct.pack("<H", total_ticks))
     a.db(0xA3).abs16("ticksleft")
@@ -2192,6 +2200,7 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xB8)                                       # mov ax, divider
     a.label("imm_div"); a.bytes(struct.pack("<H", divider))
     a.db(0xE6, _PIT_CH0).db(0x88, 0xE0).db(0xE6, _PIT_CH0)   # out 0x40,al;mov al,ah;out 0x40,al
+    a.db(0x0E, 0x07)                                 # es=cs (silence is in-body)
     a.db(0xBE).abs16("silence").db(0xE8).rel16("playrec")    # silence the chip now
     a.db(0xFB)                                       # sti
     # ---- main loop: redraw scopes (vis) or just wait, until a key ----------
@@ -2207,6 +2216,7 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
         a.db(0x30, 0xE4).db(0xCD, 0x16)              # xor ah,ah ; int 0x16 (consume)
     # ---- finish: silence, restore timer + vector, (text mode,) exit ---------
     a.db(0xFA)                                       # cli
+    a.db(0x0E, 0x07)                                 # es=cs (silence is in-body)
     a.db(0xBE).abs16("silence").db(0xE8).rel16("playrec")    # mov si,silence;call playrec
     a.db(0xB0, 0x36).db(0xE6, _PIT_CMD)              # mov al,0x36;out 0x43,al
     a.db(0x30, 0xC0).db(0xE6, _PIT_CH0).db(0xE6, _PIT_CH0)   # xor al,al;out40;out40 (div 65536)
@@ -2218,12 +2228,15 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
         a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)        # mov ax,0x0003; int 0x10 (back to text mode)
     a.label("exit21")                                # RCPLAY retargets this exit
     a.db(0xB8, 0x00, 0x4C).db(0xCD, 0x21)            # mov ax,0x4C00 ; int 0x21
-    # ---- playrec: apply one [count][port,val]* record at DS:SI --------------
+    # ---- playrec: apply one [count][port,val]* record at ES:SI --------------
+    # (ES because the stream may live in a FAR segment; the in-body silence
+    # record's callers simply point ES at CS)
     a.label("playrec")
-    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb;mov cl,al;xor ch,ch
+    a.db(0x26, 0xAC).db(0x88, 0xC1).db(0x30, 0xED)   # es: lodsb;cl=al;ch=0
     a.db(0xE3).rel8("pr_done")                       # jcxz pr_done
     a.label("pr_loop")
-    a.db(0xAC).db(0x88, 0xC2).db(0x30, 0xF6).db(0xAC)        # lodsb;mov dl,al;xor dh,dh;lodsb
+    a.db(0x26, 0xAC).db(0x88, 0xC2).db(0x30, 0xF6)   # es: lodsb (port); dl=al
+    a.db(0x26, 0xAC)                                 # es: lodsb (value)
     a.db(0x80, 0xFA, _VIZ_PORT)                      # cmp dl,0xF0
     a.db(0x72).rel8("pr_hw")                         # jb pr_hw (real port)
     a.db(0x80, 0xE2, 0x03).db(0x89, 0xD7)            # and dl,3 ; mov di,dx
@@ -2250,7 +2263,8 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xC3)                                       # ret
     # ---- isr: every `subdiv`th IRQ0, apply one sub-tick record --------------
     a.label("isr")
-    a.db(0x50, 0x51, 0x52, 0x56, 0x57, 0x1E, 0x0E, 0x1F)  # push ax,cx,dx,si,di,ds; push cs;pop ds
+    a.db(0x50, 0x51, 0x52, 0x56, 0x57, 0x1E, 0x06)   # push ax,cx,dx,si,di,ds,es
+    a.db(0x0E, 0x1F)                                 # ds = cs
     a.db(0xFE, 0x0E).abs16("subcount")               # dec byte [subcount]
     a.db(0x75).rel8("isr_eoi")                       # jnz isr_eoi
     a.db(0xC6, 0x06).abs16("subcount").db(subdiv & 0xFF)     # mov byte[subcount], subdiv
@@ -2262,14 +2276,21 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.db(0xC7, 0x06).abs16("ticksleft")              # mov word[ticksleft], total
     a.label("imm_total_b"); a.bytes(struct.pack("<H", total_ticks))
     a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")   # mov word[streamptr],stream
+    a.db(0xA1).abs16("sseg0").db(0xA3).abs16("sseg") # ...and the base segment
     a.label("isr_play")
+    a.db(0x8E, 0x06).abs16("sseg")                   # es = the stream segment
     a.db(0x8B, 0x36).abs16("streamptr")              # mov si,[streamptr]
     a.db(0xE8).rel16("playrec")                      # call playrec
-    a.db(0x89, 0x36).abs16("streamptr")              # mov [streamptr],si
+    a.db(0x89, 0xF0)                                 # normalize the far pointer
+    a.db(0xB1, 0x04).db(0xD3, 0xE8)                  # (ax = si >> 4...
+    a.db(0x01, 0x06).abs16("sseg")                   #  segment += ax,
+    a.db(0x83, 0xE6, 0x0F)                           #  si &= 0x0F) -- streams
+    a.db(0x89, 0x36).abs16("streamptr")              # can span all of memory
     a.db(0xFF, 0x0E).abs16("ticksleft")              # dec word [ticksleft]
     a.label("isr_eoi")
     a.db(0xB0, 0x20).db(0xE6, 0x20)                  # mov al,0x20 ; out 0x20,al (EOI)
-    a.db(0x1F, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0xCF)   # pop ds,di,si,dx,cx,ax ; iret
+    a.db(0x07, 0x1F, 0x5F, 0x5E, 0x5A, 0x59, 0x58)   # pop es,ds,di,si,dx,cx,ax
+    a.db(0xCF)                                       # iret
     _emit_scope_code(a, vis)                          # scope renderers (shared)
     # ---- variables ----------------------------------------------------------
     a.label("old_off"); a.db(0x00, 0x00)
@@ -2277,6 +2298,8 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
     a.label("streamptr"); a.db(0x00, 0x00)
     a.label("ticksleft"); a.db(0x00, 0x00)
     a.label("tport"); a.bytes(struct.pack("<H", tandy_port))   # physical PSG
+    a.label("sseg0"); a.db(0x00, 0x00)               # stream base segment
+    a.label("sseg"); a.db(0x00, 0x00)                # ...and the live one
     a.label("subcount"); a.db(subdiv & 0xFF)
     a.label("viz"); a.db(0x00, 0x00, 0x00, 0x00)     # per-channel scope periods
     a.label("strike"); a.db(0x00, 0x00, 0x00, 0x00)  # per-channel note-on latch (VU)
@@ -2560,20 +2583,24 @@ def _emit_sb_block_isr(a: "_Asm", sb_port: int, total_subs: int,
     _emit_sb_synth_sample(a, capture)                # al = sample (no cx/dx/di)
     a.db(0x88, 0x05).db(0x47)                        # mov [di],al; inc di
     a.db(0xFF, 0x0E).abs16("sampctr")                # a sub-tick boundary?
-    a.db(0x75).rel8("sd_ns")
-    a.db(0x51, 0x57)                                 # push cx, di
+    a.db(0x74, 0x03).db(0xE9).rel16("sd_ns")         # jz +3; jmp near (the far
+    a.db(0x51, 0x57, 0x06)                           # walk grew past rel8)
+    # push cx, di, es
+    a.db(0x8E, 0x06).abs16("sseg")                   # es = the stream segment
     a.db(0xA1).abs16("sampsub").db(0xA3).abs16("sampctr")
     a.db(0x83, 0x3E).abs16("ticksleft").db(0x00)     # song end: rewind (repeat)
     a.db(0x75).rel8("sd_apply")
     a.db(0xC7, 0x06).abs16("ticksleft")
     a.label("imm_total_b"); a.bytes(_w(total_subs))
     a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")
+    a.db(0xA1).abs16("sseg0").db(0xA3).abs16("sseg")
+    a.db(0x8E, 0x06).abs16("sseg")
     a.label("sd_apply")
     a.db(0x8B, 0x36).abs16("streamptr")              # walk one record
-    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb (nchanges); cx
+    a.db(0x26, 0xAC).db(0x88, 0xC1).db(0x30, 0xED)   # es: lodsb (nchanges); cx
     a.db(0xE3).rel8("sd_noev")
     a.label("sd_evl")
-    a.db(0xAC).db(0x88, 0xC2)                        # voice | level<<4
+    a.db(0x26, 0xAC).db(0x88, 0xC2)                  # es: voice | level<<4
     a.db(0x24, 0x0F).db(0x30, 0xE4)
     a.db(0x89, 0xC7)                                 # di = voice (ours is saved)
     a.db(0x89, 0xC3).db(0x01, 0xDB)                  # bx = voice*2
@@ -2581,17 +2608,21 @@ def _emit_sb_block_isr(a: "_Asm", sb_port: int, total_subs: int,
     a.db(0x88, 0xD6).db(0x30, 0xD2)                  # dx = level*256
     a.db(0x81, 0xC2).abs16("wavetbl")
     a.db(0x89, 0x97).abs16("wptr")                   # [wptr+bx] = table
-    a.db(0xAD)                                        # lodsw (the note word)
+    a.db(0x26, 0xAD)                                 # es: lodsw (the note word)
     a.db(0x89, 0x87).abs16("inc")                    # [inc+bx] = ax (no phase
-    a.db(0xAC).db(0x88, 0x85).abs16("viz")           # reset: continuous retune)
+    a.db(0x26, 0xAC).db(0x88, 0x85).abs16("viz")     # reset: continuous retune)
     a.db(0x08, 0xC0).db(0x74).rel8("sd_nostr")
     a.db(0xC6, 0x85).abs16("strike").db(0x01)        # VU onset latch
     a.label("sd_nostr")
     a.db(0xE2).rel8("sd_evl")
     a.label("sd_noev")
+    a.db(0x89, 0xF0)                                 # normalize the far ptr
+    a.db(0xB1, 0x04).db(0xD3, 0xE8)                  # ax = si >> 4
+    a.db(0x01, 0x06).abs16("sseg")                   # segment += ax
+    a.db(0x83, 0xE6, 0x0F)                           # si &= 0x0F
     a.db(0x89, 0x36).abs16("streamptr")
     a.db(0xFF, 0x0E).abs16("ticksleft")
-    a.db(0x5F, 0x59)                                 # pop di, cx
+    a.db(0x07, 0x5F, 0x59)                           # pop es, di, cx
     a.label("sd_ns")
     a.db(0x49)                                       # dec cx (block done?)
     a.db(0x74, 0x03).db(0xE9).rel16("sd_fill")       # jz +3; jmp near fill
@@ -2884,6 +2915,11 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xA0).abs16("base61").db(0xE6, _SPEAKER)    # apply base now
     # stream pointers; sampctr=1 so the first sub-tick applies immediately
     a.db(0xB8).abs16("stream").db(0xA3).abs16("streamptr")
+    a.db(0xB8)                                       # stream segment (0 = CS,
+    a.label("imm_sseg"); a.bytes(_w(0))              # the in-body standalone
+    a.db(0x09, 0xC0).db(0x75, 0x02).db(0x8C, 0xC8)   # case; RCPLAY patches the
+    a.db(0xA3).abs16("sseg0")                        # far segment its loader
+    a.db(0xA3).abs16("sseg")                         # loaded the stream into)
     a.db(0xB8)                                       # mov ax, total_subs
     a.label("imm_total_a"); a.bytes(_w(total_subs))
     a.db(0xA3).abs16("ticksleft")
@@ -2996,22 +3032,25 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         else:
             a.db(0x75).rel8("isr_eoi")                   # jnz eoi (fast path skips di)
         a.db(0x57)                                        # push di (the event path uses it)
+        a.db(0x06).db(0x8E, 0x06).abs16("sseg")          # push es; es = stream seg
         a.db(0xA1).abs16("sampsub").db(0xA3).abs16("sampctr")   # reload sampctr
         a.db(0x83, 0x3E).abs16("ticksleft").db(0x00)     # cmp word[ticksleft],0
         a.db(0x75).rel8("sp_apply")                      # jne apply
         a.db(0xC7, 0x06).abs16("ticksleft")              # rewind (auto-repeat)
         a.label("imm_total_b"); a.bytes(_w(total_subs))
         a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")
+        a.db(0xA1).abs16("sseg0").db(0xA3).abs16("sseg")
+        a.db(0x8E, 0x06).abs16("sseg")                   # (es too)
         a.label("sp_apply")
         a.db(0x8B, 0x36).abs16("streamptr")              # si=[streamptr]
-        a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb (nchanges); cl=al; ch=0
+        a.db(0x26, 0xAC).db(0x88, 0xC1).db(0x30, 0xED)   # es: lodsb (nchanges)
         if fm:                                           # body too long for a short jump
             a.db(0xE3, 0x03).db(0xE9).rel16("sp_evl")    # jcxz +3 ; jmp near evl
             a.db(0xE9).rel16("sp_noev")                  # (cx==0) jmp near noev
         else:
             a.db(0xE3).rel8("sp_noev")                   # jcxz noev
         a.label("sp_evl")
-        a.db(0xAC)                                        # lodsb (voice | level<<4)
+        a.db(0x26, 0xAC)                                 # es: lodsb (voice | level<<4)
         a.db(0x88, 0xC2)                                 # mov dl,al (keep the packed byte)
         a.db(0x24, 0x0F).db(0x30, 0xE4)                  # and al,0x0F (voice); xor ah,ah
         a.db(0x89, 0xC7)                                 # mov di,ax (voice: byte index)
@@ -3022,7 +3061,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
             a.db(0x88, 0xD6).db(0x30, 0xD2)              # mov dh,dl; xor dl,dl (dx=level*256)
             a.db(0x81, 0xC2).abs16("wavetbl")            # add dx, wavetbl
             a.db(0x89, 0x97).abs16("wptr")               # [wptr+bx] = dx
-        a.db(0xAD)                                        # lodsw (the note word)
+        a.db(0x26, 0xAD)                                 # es: lodsw (the note word)
         if fm:
             # FM build: EVERY voice is on the OPL2 -- voices 0..2 are melodic
             # channels (the word is the packed note), voice 3 is percussion (the
@@ -3044,7 +3083,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         # Tandy, and 1-voice engines, which all retune continuously by nature.
         if fm:
             a.label("sp_vz")
-        a.db(0xAC).db(0x88, 0x85).abs16("viz")           # lodsb (viz); [viz+di]=al
+        a.db(0x26, 0xAC).db(0x88, 0x85).abs16("viz")     # es: lodsb (viz); [viz+di]=al
         a.db(0x08, 0xC0).db(0x74).rel8("sp_nostr")       # or al,al; jz (note-off, no strike)
         a.db(0xC6, 0x85).abs16("strike").db(0x01)        # [strike+di]=1 (VU onset)
         a.label("sp_nostr")
@@ -3059,8 +3098,13 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         else:
             a.db(0xE2).rel8("sp_evl")                    # loop
         a.label("sp_noev")
+        a.db(0x89, 0xF0)                                 # normalize the far ptr:
+        a.db(0xB1, 0x04).db(0xD3, 0xE8)                  # ax = si >> 4
+        a.db(0x01, 0x06).abs16("sseg")                   # segment += ax
+        a.db(0x83, 0xE6, 0x0F)                           # si &= 0x0F
         a.db(0x89, 0x36).abs16("streamptr")              # [streamptr]=si
         a.db(0xFF, 0x0E).abs16("ticksleft")              # dec word[ticksleft]
+        a.db(0x07)                                        # pop es
         a.db(0x5F)                                        # pop di
         a.label("isr_eoi")
         a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
@@ -3075,6 +3119,8 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     a.label("streamptr"); a.db(0x00, 0x00)
     a.label("ticksleft"); a.db(0x00, 0x00)
     a.label("sampctr"); a.db(0x00, 0x00)
+    a.label("sseg0"); a.db(0x00, 0x00)               # stream base segment
+    a.label("sseg"); a.db(0x00, 0x00)                # ...and the live one
     a.label("sampsub"); a.bytes(_w(samps_per_sub))   # samples per sub-tick (const)
     a.label("sderr"); a.db(0x00)                     # delta-sigma error
     a.label("nlfsr"); a.bytes(_w(_NOISE_SEED))       # noise LFSR state (nonzero)
@@ -3193,6 +3239,11 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0xB0, _SPK4_MCS_PULSE).db(0xE6, _PIT_CH2).db(0xB0, 0x00).db(0xE6, _PIT_CH2)
     a.db(0xA0).abs16("base61").db(0xE6, _SPEAKER)    # apply base now
     a.db(0xB8).abs16("stream").db(0xA3).abs16("streamptr")
+    a.db(0xB8)                                       # stream segment (0 = CS,
+    a.label("imm_sseg"); a.bytes(_w(0))              # standalone; RCPLAY
+    a.db(0x09, 0xC0).db(0x75, 0x02).db(0x8C, 0xC8)   # patches the far segment)
+    a.db(0xA3).abs16("sseg0")
+    a.db(0xA3).abs16("sseg")
     a.db(0xB8)                                       # mov ax, total_subs
     a.label("imm_total_a"); a.bytes(_w(total_subs))
     a.db(0xA3).abs16("ticksleft")
@@ -3253,14 +3304,15 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0xB8, 0x00, 0x4C).db(0xCD, 0x21)            # exit to DOS
     # ---- tempo ISR (INT 8): scale + patch this sub-tick's increments -----------
     a.label("tisr")
-    a.db(0x50, 0x53, 0x51, 0x52, 0x56, 0x57)         # push ax,bx,cx,dx,si,di (ds=cs)
+    a.db(0x50, 0x53, 0x51, 0x52, 0x56, 0x57, 0x06)   # push ax,bx,cx,dx,si,di,es
+    a.db(0x8E, 0x06).abs16("sseg")                   # es = the stream segment
     a.db(0x8B, 0x36).abs16("streamptr")              # mov si,[streamptr]
-    a.db(0x8A, 0x0C).db(0x30, 0xED).db(0x46)         # mov cl,[si]; xor ch,ch; inc si
+    a.db(0x26, 0x8A, 0x0C).db(0x30, 0xED).db(0x46)   # mov cl,es:[si]; ch=0; si++
     a.db(0xE3).rel8("tskip")                         # jcxz tskip (no changes)
     a.label("tevl")
-    a.db(0x8A, 0x04).db(0x24, 0x0F)                  # mov al,[si]; and al,0x0F (voice)
+    a.db(0x26, 0x8A, 0x04).db(0x24, 0x0F)            # mov al,es:[si] (voice)
     a.db(0x88, 0xC3).db(0x30, 0xFF).db(0xD1, 0xE3)   # mov bl,al; xor bh,bh; shl bx,1
-    a.db(0x8B, 0x44, 0x01)                           # mov ax,[si+1] (raw increment)
+    a.db(0x26, 0x8B, 0x44, 0x01)                     # mov ax,es:[si+1] (raw inc)
     a.db(0x51)                                       # push cx (record counter)
     a.db(0xF7, 0x26).abs16("cal_el")                 # dx:ax = inc * elapsed
     a.db(0x8B, 0x0E).abs16("cal_rf")                 # cx = reference window
@@ -3273,10 +3325,15 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0x83, 0xC6, 0x04)                           # add si,4 (next change record)
     a.db(0xE2).rel8("tevl")                          # loop tevl
     a.label("tskip")
+    a.db(0x89, 0xF0)                                 # normalize the far ptr:
+    a.db(0xB1, 0x04).db(0xD3, 0xE8)                  # ax = si >> 4
+    a.db(0x01, 0x06).abs16("sseg")                   # segment += ax
+    a.db(0x83, 0xE6, 0x0F)                           # si &= 0x0F
     a.db(0x89, 0x36).abs16("streamptr")              # mov [streamptr],si
     a.db(0xFF, 0x0E).abs16("ticksleft")              # dec word[ticksleft]
     a.db(0x75).rel8("tdone")                         # jnz tdone (not end of song)
     a.db(0xC7, 0x06).abs16("streamptr").abs16("stream")      # rewind to the top
+    a.db(0xA1).abs16("sseg0").db(0xA3).abs16("sseg") # ...segment too
     a.db(0xC7, 0x06).abs16("ticksleft")
     a.label("imm_total_b"); a.bytes(_w(total_subs))
     a.label("tdone")
@@ -3292,7 +3349,8 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0xC7, 0x06).abs16("fgjmp").db(0x90, 0x90)   # NOP the playback jmp -> quit
     a.label("tnokey")
     a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
-    a.db(0x5F, 0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)  # pop di,si,dx,cx,bx,ax; iret
+    a.db(0x07, 0x5F, 0x5E, 0x5A, 0x59, 0x5B, 0x58)   # pop es,di,si,dx,cx,bx,ax
+    a.db(0xCF)                                       # iret
     # ---- variables + data -----------------------------------------------------
     a.label("old_off"); a.db(0x00, 0x00)
     a.label("old_seg"); a.db(0x00, 0x00)
@@ -3302,6 +3360,8 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.label("ticksleft"); a.db(0x00, 0x00)
     a.label("cal_el"); a.bytes(_w(1))                # measured cal window
     a.label("cal_rf"); a.bytes(_w(1))                # reference cal window
+    a.label("sseg0"); a.db(0x00, 0x00)               # stream base segment
+    a.label("sseg"); a.db(0x00, 0x00)                # ...and the live one
     a.label("nlfsr"); a.bytes(_w(_NOISE_SEED))       # noise LFSR state (nonzero)
     a.label("incaddr")                               # voice -> address of its self-mod inc
     a.abs16("fginc0"); a.abs16("fginc1"); a.abs16("fginc2"); a.abs16("fgninc")

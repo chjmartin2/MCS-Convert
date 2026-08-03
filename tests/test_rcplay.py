@@ -25,17 +25,17 @@ def _labels_and_orgs():
         cap = {}
         ba = (labels[RP._BANK_OWNER]["wavetbl"] if i in RP._SHARED_BANK
               else None)
-        RP._assemble_build(*b, org, heap, cap, bank_at=ba)
+        RP._assemble_build(*b, org, 0, cap, bank_at=ba)
         labels.append(cap["labels"])
     return labels, orgs, heap
 
 
 def test_rcplay_builds_and_is_com_sized():
     com = RP.build_rcplay()
-    assert 20 * 1024 < len(com) < 34 * 1024           # loader + 11 engines
-    # stream heap: the largest real-world PERF stream (Mega Man II 1-voice)
-    # is ~25 KB; keep at least 30 KB of headroom
-    assert 0xFFF0 - 0x100 - len(com) > 30 * 1024
+    assert 20 * 1024 < len(com) < 40 * 1024           # loader + 11 engines
+    # streams load FAR (CS+0x2000, up to top of conventional memory), so the
+    # .COM segment only has to hold the code itself
+    assert len(com) < 0xFF00
     assert com[0] == 0xC7                             # engine-exit retarget pokes
     assert b"RCPLAY" in com and b"RCT" in com         # UI text present
 
@@ -59,12 +59,13 @@ def test_rcplay_has_the_browser_and_settings_ui():
     assert b"SB-DAC" in loader and b"OPL-FM" in loader
 
 
-def test_every_build_reads_the_shared_heap():
+def test_every_build_reads_the_far_stream():
     labels, orgs, heap = _labels_and_orgs()
     for lab in labels:
-        assert lab["stream"] == heap                  # all engines -> one heap
-    # engines are placed back to back after the loader
-    assert orgs[0] == 0x100 + RP._LOADER_SIZE
+        assert lab["stream"] == 0                     # offset 0 of the FAR
+        assert "imm_sseg" in lab                      # segment (patched by the
+    # engines are placed back to back after the loader  loader; 0 baked = CS
+    assert orgs[0] == 0x100 + RP._LOADER_SIZE         # for standalone .COMs)
 
 
 def test_loader_patches_every_engine_immediate():

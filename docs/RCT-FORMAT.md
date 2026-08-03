@@ -141,8 +141,14 @@ the file is saved — an arpeggio is literal per-sub-tick pitch changes, vibrato
 is literal retunes. Players stay dumb; the tracker is the only thing that ever
 interprets patterns.
 
-**Size cap:** a PERF stream that must fit RCPLAY.COM's single 64 KB segment is
-rejected at save time above ~50 KB with a clear message.
+**Size cap:** RCPLAY.COM loads streams into FAR memory (CS+128 KB up to the
+top of conventional memory) and the engines walk them with normalized far
+pointers, so a stream may span hundreds of KB. Save-time limits: ~448 KB of
+stream (a worst-case DOS box's conventional memory) and 65,535 total
+sub-ticks (the players' 16-bit tick counter — roughly 18 minutes at typical
+tempos). Standalone `.COM` exports remain one 64 KB segment by format; an
+oversized song is TRUNCATED at a tick boundary with a warning instead of
+refused (RCPLAY plays the full song).
 
 ## Design rationale
 

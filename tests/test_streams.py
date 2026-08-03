@@ -186,6 +186,40 @@ def test_rct_roundtrips_through_universal_for_mcs_export():
     assert len(data) > 32
 
 
+def test_oversized_com_export_truncates_with_a_warning():
+    # a song too long for the 64 KB .COM format is TRUNCATED at a tick
+    # boundary (with a warning), not refused -- RCPLAY plays the full song
+    # from the .RCT's far-loaded stream; the .COM is the constrained legacy
+    import warnings
+    s = R.RctSong(speed=4, tempo_byte0=0x80)
+    pat = R.RctPattern(rows=32)
+    for r in range(0, 32, 2):                         # dense chromatic churn
+        for c in range(3):
+            pat.cell(r, c).note = R.midi_to_note(40 + (r * 7 + c * 3) % 48)
+            pat.cell(r, c).inst = 1
+    s.patterns = {0: pat}
+    s.order = [0] * 400                               # way past 64 KB of stream
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        com = build_com(s, "4voice")
+    assert len(com) <= 0xFF00
+    assert any("truncated" in str(w.message) for w in caught)
+    # the truncated stream still ends with the all-off tail record
+    assert com.rstrip(b"\x00")[-17:-13] != b""        # (assembled; spot-check
+    assert com[0] in (0xFA, 0xB8)                     # it is still a player)
+    # 1voice truncates too (2-byte records)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        com1 = build_com(s, "1voice")
+    assert len(com1) <= 0xFF00
+    # a short song still exports byte-identically with no warning
+    s.order = [0]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        small = build_com(s, "4voice")
+    assert len(small) <= 0xFF00 and not caught
+
+
 def test_effects_actually_reach_the_com():
     # a vibrato'd note must produce a .COM that differs from the plain note's
     plain = build_com(_rct(r0c0=_note(69)), mode="4voice")

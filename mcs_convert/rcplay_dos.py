@@ -18,9 +18,14 @@ Two ways to run it:
 
 A hand-assembled LOADER parses the command line, opens the file (int 21h),
 walks the chunk table to the PERF stream for the chosen target, loads the
-stream into a shared heap inside the .COM's segment, patches the chosen
-engine's labeled immediates (total sub-ticks, PIT divider, samples/sub-tick,
-calibration constants), and jumps into it. The engines are the SAME proven
+stream into FAR memory (CS+0x2000, past the 64 KB vis back-buffer, in 32 KB
+chunks up to the top of conventional memory -- streams are no longer bound
+by the .COM's own segment), patches the chosen engine's labeled immediates
+(total sub-ticks, stream segment, PIT divider, samples/sub-tick, calibration
+constants), and jumps into it. Engines read stream bytes with ES-overridden
+fetches and renormalize the far pointer every record, so a stream can span
+hundreds of KB (~20+ minutes; the 16-bit sub-tick counter is the remaining
+ceiling). The engines are the SAME proven
 player bodies the .COM exports use — assembled here with `org`/`stream_at` so
 they live at fixed offsets and read the loaded stream. Every engine's DOS
 exit is retargeted at startup to a common `after_play`, which returns to the
@@ -88,7 +93,7 @@ from typing import List, Optional, Tuple
 from . import dosplayer as D
 from .dosplayer import _Asm, _w
 
-_LOADER_SIZE = 0x1C00            # loader + browser + detection + file table, padded
+_LOADER_SIZE = 0x1E00            # loader + browser + detection + file table, padded
 _CAL_THRESH = 6000               # PIT counts for 2048 iterations: above = XT-slow
 _MAX_FILES = 64                  # browser capacity (13 bytes each)
 _LIST_ROWS = 19                  # browser rows in the file box (rows 1..19)
@@ -109,6 +114,9 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
 _BANK_OWNER = 8                  # SBDAC embeds the 4 KB wavetable bank...
 _SHARED_BANK = (9, 10)           # ...SBFM + SBDACV reference it (label only)
 _SHARED_BUF = (10,)              # SBDACV also shares SBDAC's 1 KB DMA ring
+_STREAM_SEG = 0x2000             # streams load at CS+0x2000 (past the 64 KB
+#                                  vis back buffer at CS+0x1000) and run to
+#                                  the top of conventional memory
 
 
 def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
@@ -164,16 +172,16 @@ def build_rcplay() -> bytes:
         orgs.append(pos)
         pos += n
     heap = (pos + 15) & ~15
-    max_stream = 0xFFF0 - heap
-    if max_stream < 16 * 1024:
-        raise ValueError("engine builds leave too little heap for streams")
+    max_stream = 0                                   # streams live FAR now --
+    if heap > 0xFF00:                                # bounded by conventional
+        raise ValueError("engine builds overflow the .COM segment")   # memory
 
     bodies, labels = [], []
     for i, ((mode, vis, fg, sb, fm), org) in enumerate(zip(BUILDS, orgs)):
         cap: dict = {}
         ba = labels[_BANK_OWNER]["wavetbl"] if i in _SHARED_BANK else None
         bu = labels[_BANK_OWNER]["sbbuf"] if i in _SHARED_BUF else None
-        bodies.append(_assemble_build(mode, vis, fg, sb, fm, org, heap, cap,
+        bodies.append(_assemble_build(mode, vis, fg, sb, fm, org, 0, cap,
                                       bank_at=ba, buf_at=bu))
         labels.append(cap["labels"])
 
@@ -395,15 +403,49 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x80, 0x3E).abs16("p_want").db(0x03)        # load for the chosen
     _jne_far(a, "h_e_fmt")                           # mix rate)
     a.label("gp_v")
-    a.db(0x83, 0x3E).abs16("phdr", 14).db(0x00)      # length high word == 0?
+    # ---- capacity: the stream loads FAR (CS+0x2000 up to the top of memory);
+    # paragraphs needed = (32-bit length + 15) >> 4 vs the PSP's top-of-memory
+    # word at [0x0002] (a .COM owns everything up to it)
+    a.db(0xA1).abs16("phdr", 12)                     # dx:ax = stream length
+    a.db(0x8B, 0x16).abs16("phdr", 14)
+    a.db(0x05, 0x0F, 0x00).db(0x83, 0xD2, 0x00)      # += 15
+    for _ in range(4):
+        a.db(0xD1, 0xEA).db(0xD1, 0xD8)              # dx:ax >>= 4 (paragraphs)
+    a.db(0x09, 0xD2)                                 # >1 MB of stream? never
     _jne_far(a, "h_e_big")
-    a.db(0xA1).abs16("phdr", 12)                     # ax = length low
-    a.db(0x3D).bytes(_w(max_stream))
+    a.db(0x89, 0xC1)                                 # cx = paragraphs
+    a.db(0x8C, 0xC8).db(0x05).bytes(_w(_STREAM_SEG))
+    a.db(0xA3).abs16("l_sseg")                       # the read cursor segment
+    a.db(0x01, 0xC8)                                 # ax = base + paragraphs
+    a.db(0x3B, 0x06, 0x02, 0x00)                     # fits under top-of-memory?
     a.db(0x76, 0x03).db(0xE9).rel16("h_e_big")       # ja h_e_big
-    a.db(0x89, 0xC1)                                 # cx = length
-    a.db(0xBA).bytes(_w(heap))                       # dx = heap
-    a.db(0x8B, 0x1E).abs16("handle").db(0xB4, 0x3F).db(0xCD, 0x21)
+    # ---- chunked read: 32 KB per int 21h call into successive segments ------
+    a.label("rd_l")
+    a.db(0xA1).abs16("phdr", 12)                     # anything left?
+    a.db(0x0B, 0x06).abs16("phdr", 14)
+    a.db(0x74).rel8("rd_done")
+    a.db(0xB9).bytes(_w(0x8000))                     # cx = chunk size
+    a.db(0x83, 0x3E).abs16("phdr", 14).db(0x00)
+    a.db(0x75).rel8("rd_go")                         # >64 KB left: full chunk
+    a.db(0xA1).abs16("phdr", 12)
+    a.db(0x39, 0xC8)                                 # cmp ax,cx
+    a.db(0x73).rel8("rd_go")
+    a.db(0x89, 0xC1)                                 # cx = the remainder
+    a.label("rd_go")
+    a.db(0x8B, 0x1E).abs16("handle")                 # bx first (DS swaps next)
+    a.db(0xA1).abs16("l_sseg")
+    a.db(0x1E).db(0x8E, 0xD8)                        # push ds; ds = window seg
+    a.db(0x31, 0xD2)                                 # dx = 0 (window offset)
+    a.db(0xB4, 0x3F).db(0xCD, 0x21)                  # read
+    a.db(0x1F)                                       # pop ds
     a.db(0x73, 0x03).db(0xE9).rel16("h_e_read")
+    a.db(0x39, 0xC8)                                 # short read?
+    _jne_far(a, "h_e_read")
+    a.db(0x81, 0x06).abs16("l_sseg").bytes(_w(0x800))    # next 32 KB window
+    a.db(0x29, 0x06).abs16("phdr", 12)               # remaining -= bytes read
+    a.db(0x83, 0x1E).abs16("phdr", 14).db(0x00)
+    a.db(0xEB).rel8("rd_l")
+    a.label("rd_done")
     a.db(0x8B, 0x1E).abs16("handle").db(0xB4, 0x3E).db(0xCD, 0x21)   # close
 
     # ---- effective mix rate: default = the header's (author's) divider; a
@@ -1093,14 +1135,16 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     # walk [n][voice|lvl, pitch_lo, pitch_hi, viz]* records; each nonzero 8.8
     # pitch word becomes T[idx] + (T[idx+1]-T[idx])*frac/256 (word 0 = off).
     a.label("conv_v2")
-    a.db(0xBE).bytes(_w(heap))                       # si = the loaded stream
+    a.db(0x8C, 0xC8).db(0x05).bytes(_w(_STREAM_SEG))
+    a.db(0x8E, 0xC0)                                 # es = the far stream
+    a.db(0x31, 0xF6)                                 # si = 0
     a.db(0x8B, 0x2E).abs16("phdr", 6)                # bp = total sub-ticks
     a.label("cv_rec")
-    a.db(0xAC).db(0x88, 0xC1).db(0x30, 0xED)         # lodsb; cx = event count
+    a.db(0x26, 0xAC).db(0x88, 0xC1).db(0x30, 0xED)   # es: lodsb; cx = events
     a.db(0xE3).rel8("cv_nx")
     a.label("cv_ev")
-    a.db(0xAC)                                       # skip voice|level
-    a.db(0x8B, 0x04)                                 # ax = pitch word
+    a.db(0x26, 0xAC)                                 # skip voice|level
+    a.db(0x26, 0x8B, 0x04)                           # ax = es: pitch word
     a.db(0x09, 0xC0).db(0x74).rel8("cv_st")          # 0 = note off, stays 0
     a.db(0x88, 0xE3).db(0xB7, 0x00)                  # bx = whole MIDI
     a.db(0x83, 0xEB, 24)                             # table index = midi - 24
@@ -1115,12 +1159,16 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x88, 0xE0).db(0x88, 0xD4)                  # >> 8
     a.db(0x03, 0x87).abs16("ptab")                   # + T[idx]
     a.label("cv_st")
-    a.db(0x89, 0x04)                                 # write the increment back
+    a.db(0x26, 0x89, 0x04)                           # es: write the increment
     a.db(0x83, 0xC6, 0x03)                           # past word + viz
     a.db(0xE2).rel8("cv_ev")
     a.label("cv_nx")
-    a.db(0x4D).db(0x75).rel8("cv_rec")               # dec bp; jnz
-    a.db(0xC3)
+    a.db(0x89, 0xF0)                                 # normalize: ax = si >> 4
+    a.db(0xB1, 0x04).db(0xD3, 0xE8)
+    a.db(0x8C, 0xC2).db(0x01, 0xC2).db(0x8E, 0xC2)   # es += ax
+    a.db(0x83, 0xE6, 0x0F)                           # si &= 0x0F
+    a.db(0x4D).db(0x74, 0x03).db(0xE9).rel16("cv_rec")   # dec bp; loop (near:
+    a.db(0xC3)                                       # the far walk grew)
 
     # ---- OPL2 register write w/ bus-settle delays (al=reg, ah=val) -----------
     a.label("oplw")
@@ -1306,7 +1354,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
                       ("e_open", "cannot open file - press a key$"),
                       ("e_fmt", "not an RCT v1 file - press a key$"),
                       ("e_read", "read error - press a key$"),
-                      ("e_big", "stream too large for this player - press a key$"),
+                      ("e_big", "not enough memory for this stream - press a key$"),
                       ("e_nostream", "no performance stream for this target "
                        "(re-save the file) - press a key$")):
         a.label("h_" + name)
@@ -1427,6 +1475,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("v_rate"); a.db(0)                       # 0 AUTO / 1..4 presets
     a.label("e_div"); a.db(0, 0)                     # effective mix divider
     a.label("e_samps"); a.db(0, 0)                   # effective samples/sub
+    a.label("l_sseg"); a.db(0, 0)                    # far-read cursor segment
     a.label("ptab"); a.bytes(bytes(97 * 2))          # pitch->increment table
     a.label("p_target"); a.db(0)                     # per-play resolved target
     a.label("p_want"); a.db(0)                       # PERF id to search for
@@ -1496,6 +1545,8 @@ def _emit_patch_common(a: _Asm, lab: dict) -> None:
     a.db(0xA1).abs16("phdr", 6)                      # ax = total sub-ticks
     _patch(a, lab["imm_total_a"])
     _patch(a, lab["imm_total_b"])
+    a.db(0x8C, 0xC8).db(0x05).bytes(_w(_STREAM_SEG))   # the far stream segment
+    _patch(a, lab["imm_sseg"])                       # (cs + 128 KB)
 
 
 def _emit_patch_tport(a: _Asm, lab: dict) -> None:

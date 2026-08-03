@@ -336,6 +336,31 @@ def _subtick_divider(subtick_s: float) -> int:
     return max(1, min(65535, round(D._PIT_HZ * subtick_s)))
 
 
+_COM_CAP = 0xFF00                # a .COM is ONE segment; DOS loads ~63.75 KB
+
+
+def _truncate_ticks(stream: bytes, rec_bytes: int,
+                    budget: int) -> Tuple[bytes, int]:
+    """Cut a [n][rec_bytes*n]-per-tick stream at the last WHOLE tick that fits
+    `budget` bytes. Returns (prefix, ticks kept)."""
+    i = ticks = 0
+    while i < len(stream):
+        nxt = i + 1 + rec_bytes * stream[i]
+        if nxt > budget:
+            break
+        i, ticks = nxt, ticks + 1
+    return stream[:i], ticks
+
+
+def _warn_truncated(kept: int, total: int, tick_s: float) -> None:
+    import warnings
+    warnings.warn(
+        f".COM export truncated to fit the 64 KB .COM format: kept "
+        f"{kept}/{total} ticks (~{kept * tick_s:.0f}s of ~{total * tick_s:.0f}s "
+        f"of music). RCPLAY.COM plays the full song from the .RCT.",
+        stacklevel=3)
+
+
 def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, bytes]:
     """Compile all three PERF streams for an RctSong (written into the file on
     save, consumed by RCPLAY.COM). Raises ValueError past the DOS size cap."""
@@ -388,16 +413,30 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
         com = D._assemble_spk4(_subtick_divider(subtick_s), 1, total, stream, vis,
                                skip, b"", False, True, sb_port,
                                D._sb_wave_bank(wf), wf, True)
-        if len(com) > 0xFF00:
-            raise ValueError(f".COM is {len(com)} bytes — too big for one segment")
+        if len(com) > _COM_CAP:                       # truncate, don't refuse
+            tail, body = stream[-17:], stream[:-17]   # (17 = the all-off tick)
+            keep, kept = _truncate_ticks(
+                body, 4, _COM_CAP - (len(com) - len(stream)) - 17)
+            _warn_truncated(kept + 1, total, subtick_s)
+            com = D._assemble_spk4(_subtick_divider(subtick_s), 1, kept + 1,
+                                   keep + tail, vis, skip, b"", False, True,
+                                   sb_port, D._sb_wave_bank(wf), wf, True)
         return com
     if mode == "4voice":
         if foreground:
             fs_fg = float(mix_rate) if mix_rate else D._FG_FS
             stream, total = spk4_stream(flat)
             stream = _spk4_pitch_to_incs(stream, fs_fg)
-            return D._assemble_spk4_fg(_subtick_divider(subtick_s), total, stream,
-                                       fs_fg)
+            com = D._assemble_spk4_fg(_subtick_divider(subtick_s), total,
+                                      stream, fs_fg)
+            if len(com) > _COM_CAP:
+                tail, body = stream[-17:], stream[:-17]
+                keep, kept = _truncate_ticks(
+                    body, 4, _COM_CAP - (len(com) - len(stream)) - 17)
+                _warn_truncated(kept + 1, total, subtick_s)
+                com = D._assemble_spk4_fg(_subtick_divider(subtick_s), kept + 1,
+                                          keep + tail, fs_fg)
+            return com
         div = D._spk4_div_for(mix_rate)
         fs = D._PIT_HZ / div
         stream, total = spk4_stream(flat)
@@ -412,6 +451,14 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
             wave_table = D._sb_wave_bank(scope_wave)
         com = D._assemble_spk4(div, samps, total, stream, vis, skip, b"",
                                False, sb, sb_port, wave_table, scope_wave, False)
+        if len(com) > _COM_CAP:
+            tail, body = stream[-17:], stream[:-17]
+            keep, kept = _truncate_ticks(
+                body, 4, _COM_CAP - (len(com) - len(stream)) - 17)
+            _warn_truncated(kept + 1, total, subtick_s)
+            com = D._assemble_spk4(div, samps, kept + 1, keep + tail, vis,
+                                   skip, b"", False, sb, sb_port, wave_table,
+                                   scope_wave, False)
     elif mode in ("tandy", "1voice"):
         if mode == "tandy":
             stream, total = tandy_stream(flat)
@@ -420,12 +467,17 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
             stream, total, tick_s = mono_stream(flat, arp=True)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
-        stream += sil_bytes
-        total += 1
-        com = D._assemble(_subtick_divider(tick_s), 1, total, sil_bytes, stream,
-                          vis, skip, tandy_port=tandy_port)
+        com = D._assemble(_subtick_divider(tick_s), 1, total + 1, sil_bytes,
+                          stream + sil_bytes, vis, skip, tandy_port=tandy_port)
+        if len(com) > _COM_CAP:
+            keep, kept = _truncate_ticks(
+                stream, 2,
+                _COM_CAP - (len(com) - len(stream) - len(sil_bytes))
+                - len(sil_bytes))
+            _warn_truncated(kept + 1, total + 1, tick_s)
+            com = D._assemble(_subtick_divider(tick_s), 1, kept + 1, sil_bytes,
+                              keep + sil_bytes, vis, skip,
+                              tandy_port=tandy_port)
     else:
         raise ValueError(f"unknown .COM mode {mode!r}")
-    if len(com) > 0xFF00:
-        raise ValueError(f".COM is {len(com)} bytes — too big for one segment")
     return com

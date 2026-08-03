@@ -517,13 +517,18 @@ class ExportDialog(tk.Toplevel):
             filetypes=[(label, "*" + ext)], parent=self)
         if not out:
             return
+        import warnings
         try:
-            data = self._build(label, rt, com_mode)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                data = self._build(label, rt, com_mode)
         except Exception as exc:  # noqa: BLE001 — surface build errors
             messagebox.showerror("Export failed", str(exc), parent=self)
             return
         with open(out, "wb") as fh:
             fh.write(data)
+        for w in caught:                              # e.g. .COM truncation
+            messagebox.showwarning("Export note", str(w.message), parent=self)
         self.status.configure(text=f"Exported {len(data)} bytes → "
                                    f"{os.path.basename(out)}")
 
