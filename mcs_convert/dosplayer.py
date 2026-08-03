@@ -2174,6 +2174,7 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
                       else 0x13 if vis == "vga"
                       else 0x09)                        # text/vu / VGA13h / Tandy9
         a.db(0xB8, video_mode, 0x00).db(0xCD, 0x10)     # mov ax,000N; int 0x10 (set video mode)
+        a.db(0xB4, 0x01).db(0xB9, 0x00, 0x20).db(0xCD, 0x10)   # hide the cursor
         # back buffer one 64 KB block past our program (a .COM owns all memory)
         a.db(0x8C, 0xC8).db(0x05, 0x00, 0x10)           # mov ax,cs; add ax,0x1000
         a.db(0xA3).abs16("bufseg")                      # mov [bufseg],ax
@@ -2882,6 +2883,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     elif vis:                                         # live scope: set mode + back buffer
         video_mode = 0x13 if vis == "vga" else 0x03  # VGA 320x200x256 or 80x25 text
         a.db(0xB8, video_mode, 0x00).db(0xCD, 0x10)  # mov ax,000N; int 0x10
+        a.db(0xB4, 0x01).db(0xB9, 0x00, 0x20).db(0xCD, 0x10)   # hide the cursor
         a.db(0x8C, 0xC8).db(0x05, 0x00, 0x10)        # mov ax,cs; add ax,0x1000
         a.db(0xA3).abs16("bufseg")                   # [bufseg] = back-buffer segment
     dac = sb and not fm                              # the DSP-clocked DMA engine

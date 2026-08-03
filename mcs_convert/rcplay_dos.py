@@ -527,7 +527,9 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x75).rel8("gi_n8")                         # not a VGA request
     a.db(0x80, 0x3E).abs16("vid_t").db(0x04)         # VGA hardware present?
     a.db(0x72).rel8("gi_n8")                         # no -> the text5 monitor
-    a.db(0xE9).rel16("go_vga")
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x77).rel8("gi_n8")                         # slow CPU -> text5 (blit too
+    a.db(0xE9).rel16("go_vga")                       # heavy)
     a.label("gi_n8")
     a.db(0x3C, 0x06)
     _je_far(a, "go_vu4")
@@ -750,7 +752,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xB0, 0x00).db(0xEB).rel8("svd")
     a.label("sv5"); a.db(0xB0, 0x05).db(0xEB).rel8("svd")
     a.label("sv6"); a.db(0xB0, 0x06).db(0xEB).rel8("svd")
-    a.label("sv8"); a.db(0xB0, 0x08).db(0xEB).rel8("svd")
+    a.label("sv8")                                   # VGA (mode 13h, 64KB blit):
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x76, 0x04).db(0xB0, 0x09).db(0xEB).rel8("svd")   # slow CPU -> skip to NONE
+    a.db(0xB0, 0x08).db(0xEB).rel8("svd")
     a.label("sv9"); a.db(0xB0, 0x09)                 # NONE (blank screen)
     a.label("svd")
     a.db(0xA2).abs16("v_viz")
