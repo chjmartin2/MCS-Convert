@@ -610,9 +610,9 @@ def _emit_ploty13(a: "_Asm") -> None:
     a.db(0xC3)                                          # ret
 
 
-def _emit_blit13(a: "_Asm") -> None:
+def _emit_blit13(a: "_Asm", name: str = "blit") -> None:
     """Copy the 64000-byte linear back buffer to the VGA screen at A000."""
-    a.label("blit")
+    a.label(name)
     a.db(0x1E)                                          # push ds
     a.db(0xA1).abs16("bufseg").db(0x8E, 0xD8)           # mov ax,[bufseg]; mov ds,ax
     a.db(0xB8, 0x00, 0xA0).db(0x8E, 0xC0)               # mov ax,0xA000; mov es,ax
@@ -754,11 +754,12 @@ def _emit_blit(a: "_Asm") -> None:
 
 
 def _emit_drawframe(a: "_Asm", colors=_CH, white: int = 0xFF,
-                    clear_words: int = 16384, real: bool = False) -> None:
+                    clear_words: int = 16384, real: bool = False,
+                    name: str = "drawframe") -> None:
     """Redraw all five scopes straight into the back buffer, per column (0..159).
     Tone channels scroll as solid squares; ch3 is noise; the master is the summed
     trace. `colors`/`white`/`clear_words` retarget it (mode-9 packed vs VGA 256)."""
-    a.label("drawframe")
+    a.label(name)
     a.db(0xA1).abs16("bufseg").db(0x8E, 0xC0)           # mov ax,[bufseg]; mov es,ax
     a.db(0x31, 0xFF).db(0x31, 0xC0)                     # xor di,di; xor ax,ax
     a.db(0xB9).bytes(_w(clear_words)).db(0xF3, 0xAB)    # mov cx,N; rep stosw (clear buffer)
@@ -2184,14 +2185,15 @@ def _emit_viz_dispatch_fg(a: "_Asm", n: int) -> None:
 
 
 #: the drawframe entry label per combo display (unique so they coexist)
-_COMBO_DF = {"text5": "drawframe", "vu": "df_vu", "none": "noop_df"}
+_COMBO_DF = {"text5": "drawframe", "vu": "df_vu", "vga": "df_vga",
+             "none": "noop_df"}
 
 
 def _emit_combo_code(a: "_Asm", vislist: list) -> None:
-    """Emit every dispatched display's renderer ONCE (shared text helpers not
+    """Emit every dispatched display's renderer ONCE (shared helpers not
     duplicated), each drawframe under a unique entry label, plus the per-display
-    `enter` routines and the `viztab` pointer table. Increment 2 set: text5
-    (MLT-TEXT), vu, none -- all text mode 3, so they share tcell/textrow/blit."""
+    `enter` routines and the `viztab` pointer table. Text displays share mode 3
+    + tcell/textrow/blit; VGA is a distinct mode (13h) with its own blit."""
     # text5 lays down the shared text primitives (tcell, textrow, blit) + its
     # own drawframe ("drawframe") + its helpers/tables
     _emit_scope_code(a, "text5")
@@ -2199,8 +2201,16 @@ def _emit_combo_code(a: "_Asm", vislist: list) -> None:
         _emit_t3frame(a)                             # (the box border text5 lacks)
         _emit_vu_draw(a)                             # the meter subroutine
         _emit_vu_drawframe(a, name="df_vu")
+    if "vga" in vislist:                             # the 320x200x256 pixel scope
+        _emit_ploty13(a)                             # linear pixel writer ('ploty')
+        _emit_vline(a)
+        _emit_hline(a)
+        _emit_drawframe(a, _CH13, _VGA_WHITE, 32000, False, name="df_vga")
+        _emit_blit13(a, name="bl_vga")
+        a.label("rowaddr")
+        a.bytes(struct.pack(f"<{len(_ROWADDR13)}H", *_ROWADDR13))
     a.label("noop_df"); a.db(0xC3)                   # "none": draw nothing (ret)
-    # shared text enter: mode 3 + hide cursor + back buffer + clear + text blit
+    # shared TEXT enter: mode 3 + hide cursor + back buffer + clear + text blit
     a.label("ent_txt")
     a.db(0xB8, 0x03, 0x00).db(0xCD, 0x10)            # text mode 3
     a.db(0xB4, 0x01).db(0xB9, 0x00, 0x20).db(0xCD, 0x10)   # hide cursor
@@ -2211,9 +2221,18 @@ def _emit_combo_code(a: "_Asm", vislist: list) -> None:
     a.db(0xC7, 0x06).abs16("viz_skip").bytes(_w(6))  # ~10 fps
     a.db(0xC3)
     for vis in vislist:                              # per-display enter routine
-        a.label("ent_" + vis)
-        a.db(0xC7, 0x06).abs16("viz_df").abs16(_COMBO_DF[vis])
-        a.db(0xE9).rel16("ent_txt")                  # (all increment-2 displays text)
+        if vis == "vga":                             # VGA: its own mode + blit
+            a.label("ent_vga")
+            a.db(0xC7, 0x06).abs16("viz_df").abs16("df_vga")
+            a.db(0xB8, 0x13, 0x00).db(0xCD, 0x10)    # mode 13h (clears VGA mem)
+            a.db(0x8C, 0xC8).db(0x05, 0x00, 0x10).db(0xA3).abs16("bufseg")
+            a.db(0xC7, 0x06).abs16("viz_bl").abs16("bl_vga")
+            a.db(0xC7, 0x06).abs16("viz_skip").bytes(_w(4))   # ~15 fps
+            a.db(0xC3)                               # (df_vga self-clears each frame)
+        else:                                        # text displays share ent_txt
+            a.label("ent_" + vis)
+            a.db(0xC7, 0x06).abs16("viz_df").abs16(_COMBO_DF[vis])
+            a.db(0xE9).rel16("ent_txt")
     a.label("viztab")
     for vis in vislist:
         a.abs16("ent_" + vis)
@@ -2230,6 +2249,13 @@ def _emit_combo_vars(a: "_Asm", vislist: list, wave: str) -> None:
         a.label("fx1"); a.db(0x00, 0x00)
         a.label("fy0"); a.db(0x00, 0x00)
         a.label("fy1"); a.db(0x00, 0x00)
+    if "vga" in vislist:                             # graphics-scope state text5 lacks
+        a.label("wshapeg"); a.bytes(_wave_shape(wave, _GAMP, 256))
+        a.label("prev_my"); a.db(0x00, 0x00)
+        a.label("prevy"); a.db(0, 0, 0, 0, 0, 0, 0, 0)
+        a.label("vtop"); a.db(0x00, 0x00)
+        a.label("vbot"); a.db(0x00, 0x00)
+        a.label("hend"); a.db(0x00, 0x00)
     a.label("cur_viz"); a.db(0x00)                   # initial display (loader-patched)
     a.label("viz_df"); a.abs16("drawframe")          # current drawframe pointer
     a.label("viz_bl"); a.abs16("blit")               # current blit pointer

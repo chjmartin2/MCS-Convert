@@ -146,7 +146,8 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
             bank = (D._sb_wave_bank("square")
                     if sb and bank_at is None else b"")
             # "combo" = the live-dispatch body (V cycles the displays mid-song)
-            vislist = ["text5", "vu", "none"] if vis == "combo" else None
+            vislist = (["text5", "vu", "vga", "none"]
+                       if vis == "combo" else None)
             return D._assemble_spk4(100, 160, 1, b"",
                                     "text5" if vis == "combo" else vis,
                                     D._draw_skip_for("text5", None), sb=sb,
@@ -538,6 +539,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.label("gi_n8")
     a.db(0x3C, 0x06)
     _je_far(a, "go_vu4")
+    _emit_gate_vga(a, labels[T5])                    # gate the combo's VGA slot
     _emit_patch_isr(a, labels[T5], orgs[T5])
     a.label("go_vga")
     _emit_patch_isr(a, labels[VGA], orgs[VGA])
@@ -1633,6 +1635,20 @@ def _emit_patch_sbdac(a: _Asm, lab: dict, entry: int) -> None:
     a.db(0x29, 0xD0)                                 # al = time constant
     a.db(0xA2).bytes(_w(lab["imm_sbtc"]))
     a.db(0xB8).bytes(_w(entry)).db(0xFF, 0xE0)       # jmp engine
+
+
+def _emit_gate_vga(a: _Asm, lab: dict) -> None:
+    """Make the combo's VGA slot (viztab[2]) safe: point it at the real VGA
+    enter routine only when VGA hardware is present AND the CPU is fast enough
+    for the 64 KB/frame blit; otherwise point it at `ent_none` so cycling to
+    that slot just blanks instead of garbling a display the machine can't do."""
+    a.db(0xB8).bytes(_w(lab["ent_none"]))            # ax = ent_none (gated default)
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)         # VGA present?
+    a.db(0x72, 0x0B)                                 # jb keep (no -> gated)
+    a.db(0x81, 0x3E).abs16("cal_val").bytes(_w(_CAL_THRESH))
+    a.db(0x77, 0x03)                                 # ja keep (slow -> gated)
+    a.db(0xB8).bytes(_w(lab["ent_vga"]))             # ax = ent_vga (real VGA ok)
+    a.db(0xA3).bytes(_w(lab["viztab"] + 4))          # viztab[2] = ax
 
 
 def _emit_patch_nodraw(a: _Asm, lab: dict) -> None:
