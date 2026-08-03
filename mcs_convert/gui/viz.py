@@ -402,6 +402,8 @@ class DosVizWindow:
     # is the same 640x400.
     NATIVE_W, NATIVE_H, ZOOM = 320, 200, 2
     CELL_W, CELL_H = 8, 16                       # VGA 80x25 text cell = 640x400
+    _MEASURE_SLOTS = 32                          # x-slot is a 5-bit field: a
+                                                 # measure spans x 0..31
 
     def _blit(self, c, px, palette) -> None:
         """Show a 320x200 index buffer through `palette` at 2x — one image."""
