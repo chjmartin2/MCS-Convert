@@ -57,12 +57,15 @@ the ISR engine with a live visualization. The VU display (/V6) works on
 EVERY target; text5/VGA apply to the 4-voice ISR engine.
 
 Runtime mix rate (PERF v2): the 4voice stream is PITCH-CODED (8.8 MIDI
-words), so the RATE setting (AUTO / 8 / 12 / 16 / 22 kHz) picks the 4voice
-and SB-DAC mixing rate at load time — the loader builds a pitch->increment
-table for the chosen rate and converts the loaded stream in place, then the
-proven increment-eating engines run untouched. AUTO plays the author's
-saved rate from the PERF header; v1 (increment) streams still play at
-their baked rate.
+words), so the RATE setting (AUTO / 8 / 12 / 16 / 22 / 33 / 44 kHz) picks
+the 4voice and SB-DAC mixing rate at load time — the loader builds a
+pitch->increment table for the chosen rate and converts the loaded stream
+in place, then the proven increment-eating engines run untouched. AUTO
+plays the author's saved rate from the PERF header; v1 (increment) streams
+still play at their baked rate. The 33/44K presets are for the PC SPEAKER
+on fast machines — they push the 1-bit delta-sigma carrier to ~16.6/22 kHz
+(ultrasonic); the SB DAC clamps presets to its ~23 kHz normal-mode DMA
+ceiling.
 
 Embedded engine builds:
     0  4voice foreground (no display — the XT path)
@@ -414,6 +417,13 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0x08, 0xC0).db(0x74).rel8("nc_tab")         # AUTO -> author's rate
     a.db(0xB4, 0x00).db(0x01, 0xC0).db(0x89, 0xC6)   # si = setting * 2
     a.db(0x8B, 0x84).abs16("t_rdiv")                 # the preset divider
+    # the 33/44K presets exist to push the SPEAKER's delta-sigma carrier
+    # ultrasonic; the SB DAC's normal-mode DMA tops out ~23 kHz -> clamp
+    a.db(0x80, 0x3E).abs16("p_target").db(0x04)
+    a.db(0x75).rel8("nc_ck")
+    a.db(0x3D).bytes(_w(54)).db(0x73).rel8("nc_ck")  # divider >= 54: in spec
+    a.db(0xB8).bytes(_w(54))                         # else cap at 22 kHz
+    a.label("nc_ck")
     a.db(0xA3).abs16("e_div")
     a.db(0xA1).abs16("phdr", 4)                      # rescale samples/sub-tick:
     a.db(0xF7, 0x26).abs16("phdr", 2)                # dx:ax = samps * div
@@ -674,10 +684,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     a.db(0xA2).abs16("v_tport")
     a.db(0xC3)
     a.label("cyc_r")
-    a.db(0xA0).abs16("v_rate").db(0xFE, 0xC0)        # rate: AUTO/8/12/16/22K
-    a.db(0x3C, 0x05).db(0x72, 0x02).db(0xB0, 0x00)   # (v2 4voice/DAC streams)
-    a.db(0xA2).abs16("v_rate")
-    a.db(0xC3)
+    a.db(0xA0).abs16("v_rate").db(0xFE, 0xC0)        # rate: AUTO/8/12/16/22/
+    a.db(0x3C, 0x07).db(0x72, 0x02).db(0xB0, 0x00)   # 33/44K (33/44 push the
+    a.db(0xA2).abs16("v_rate")                       # speaker's delta-sigma
+    a.db(0xC3)                                       # carrier ultrasonic)
     a.label("cyc_v")                                 # display: 0>5>6>8>9>0
     a.db(0xA0).abs16("v_viz")
     a.db(0x3C, 0x00).db(0x74).rel8("sv5")
@@ -1327,7 +1337,7 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     strz("s_n2", "ENGINE  FGND = self-calibrating loop, runs on any CPU, no display")
     strz("s_n3", "        ISR = timer engine + live displays; hidden on slow CPUs")
     strz("s_n4", "DISPLAY NONE = play over a blank screen. TNYPORT C0 = real Tandy")
-    strz("s_n5", "RATE    4voice/SB-DAC mix rate; AUTO = the song's saved rate")
+    strz("s_n5", "RATE    AUTO = saved; 33/44K = ultrasonic spkr (DAC caps 22K)")
     strz("s_back", "T / E / V / P / R or click a row   ESC / right-click back")
     strz("s_bplay", "[ PLAY ]")
     strz("s_bset", "[ SETTINGS ]")
@@ -1375,10 +1385,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     for port in (0x00C0, 0x01E0, 0x02C0):
         a.bytes(_w(port))
     a.label("t_rate")                                # mix-rate names (6-slot)
-    for v in ("AUTO", "8KHZ", "12KHZ", "16KHZ", "22KHZ"):
+    for v in ("AUTO", "8KHZ", "12KHZ", "16KHZ", "22KHZ", "33KHZ", "44KHZ"):
         a.bytes(v.encode("ascii").ljust(5, b"\x20") + b"\x00")
     a.label("t_rdiv")                                # ...and their dividers
-    for dv in (0, 149, 100, 75, 54):                 # 0 = AUTO (header's rate)
+    for dv in (0, 149, 100, 75, 54, 36, 27):         # 0 = AUTO (header's rate)
         a.bytes(_w(dv))
     a.label("c7tab")                                 # top octave (MIDI 108-119)
     for pc in range(12):                             # freq*65536/PIT in 9.7

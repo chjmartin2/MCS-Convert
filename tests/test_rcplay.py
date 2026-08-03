@@ -265,7 +265,7 @@ def test_v2_pitch_conversion_mirrors_the_loader_math():
     s.patterns = {0: pat}
     s.order = [0]
     stream, _total = spk4_stream(flatten(s))
-    for div in (149, 100, 75, 54):                    # the RATE presets
+    for div in (149, 100, 75, 54, 36, 27):            # the RATE presets
         asm = asm_convert(stream, div)
         exact = _spk4_pitch_to_incs(stream, PIT / div)
         i = 0
@@ -288,7 +288,8 @@ def test_v2_pitch_conversion_mirrors_the_loader_math():
     loader = com[:RP._LOADER_SIZE]
     assert b"".join(struct.pack("<H", c) for c in C7) in loader
     assert b"".join(struct.pack("<H", d)
-                    for d in (0, 149, 100, 75, 54)) in loader
+                    for d in (0, 149, 100, 75, 54, 36, 27)) in loader
+    assert b"33KHZ" in loader and b"44KHZ" in loader  # the ultrasonic presets
 
 
 def test_loader_cmdline_parse_simulated():
