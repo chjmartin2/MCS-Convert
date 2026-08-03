@@ -579,10 +579,8 @@ class DosVizWindow:
         for line_v in (12, 14, 16, 18, 20, 32, 34, 36, 38, 40):   # staff lines
             y = line_v * vh
             c.create_line(0, y, w, y, fill="#000000")
-        c.create_text(12, 16 * vh, text="𝄞", fill="#000000",
-                      font=("Times", int(vh * 6)))
-        c.create_text(12, 36 * vh, text="𝄢", fill="#000000",
-                      font=("Times", int(vh * 5)))
+        self._draw_clef_g(c, 17, 16 * vh, vh)
+        self._draw_clef_f(c, 17, 36 * vh, vh)
         for m in range(first, last):                  # barlines + entries
             mx = 40 + m * meas_px - xoff
             c.create_line(mx, 12 * vh, mx, 20 * vh, fill="#000000")
@@ -633,9 +631,7 @@ class DosVizWindow:
                 ly = lv_ * vh
                 c.create_line(x - r * 2.2, ly, x + r * 2.2, ly, fill=ink)
         elif kind == "rest":
-            # val indexes _NOTE_TICKS: 0=32nd .. 5=whole, same scale as notes
-            glyph = ("𝅀", "𝄿", "𝄾", "𝄽", "𝄼", "𝄻")[min(5, val)]
-            c.create_text(x, y, text=glyph, fill=ink, font=("Times", int(vh * 3)))
+            self._draw_rest(c, x, y, vh, min(5, val), ink)
         elif sym == R.SYM_SHARP:
             c.create_text(x, y, text="♯", fill=ink, font=("Times", int(vh * 2.4)))
         elif sym == R.SYM_FLAT:
@@ -651,6 +647,64 @@ class DosVizWindow:
             c.create_arc(x - slot_px, y - vh * 2, x + slot_px, y + vh * 2,
                          start=0 if below else 180, extent=180,
                          style="arc", outline=ink)
+
+    # -- vector musical glyphs ----------------------------------------------
+    # Tk on this platform cannot render ANY astral-plane character: every
+    # Musical Symbols codepoint measures as the .notdef box in every installed
+    # font (Segoe UI Symbol and Cambria Math included), so the clefs and rests
+    # are DRAWN with canvas primitives instead of typed. The BMP accidentals
+    # (sharp/flat/natural) DO render and stay as text.
+
+    def _draw_clef_g(self, c, x, y, vh) -> None:
+        """Stylized treble clef, centered on the staff's middle line."""
+        ink, wd = "#000000", max(2, int(vh * 0.4))
+        c.create_line(x, y - vh * 5.2, x, y + vh * 4.4, fill=ink, width=wd)
+        c.create_arc(x - vh * 0.4, y - vh * 5.8, x + vh * 2.0, y - vh * 3.0,
+                     start=-30, extent=210, style="arc", outline=ink, width=wd)
+        c.create_arc(x - vh * 1.8, y - vh * 2.6, x + vh * 1.8, y + vh * 2.6,
+                     start=50, extent=300, style="arc", outline=ink, width=wd)
+        c.create_arc(x - vh * 1.0, y - vh * 1.3, x + vh * 1.0, y + vh * 1.3,
+                     start=80, extent=250, style="arc", outline=ink, width=wd)
+        c.create_oval(x - vh * 1.5, y + vh * 3.6, x - vh * 0.3, y + vh * 4.8,
+                      fill=ink, outline=ink)
+
+    def _draw_clef_f(self, c, x, y, vh) -> None:
+        """Stylized bass clef: head blob on the F line, sweep, the two dots."""
+        ink, wd = "#000000", max(2, int(vh * 0.4))
+        c.create_oval(x - vh * 1.6, y - vh * 2.8, x - vh * 0.2, y - vh * 1.4,
+                      fill=ink, outline=ink)
+        c.create_arc(x - vh * 1.8, y - vh * 3.4, x + vh * 1.6, y + vh * 2.8,
+                     start=-70, extent=240, style="arc", outline=ink, width=wd)
+        for dy in (-2.8, -1.4):                   # the dots straddle the F line
+            c.create_oval(x + vh * 2.0, y + vh * dy, x + vh * 2.7,
+                          y + vh * (dy + 0.7), fill=ink, outline=ink)
+
+    def _draw_rest(self, c, x, y, vh, val, ink) -> None:
+        """val indexes _NOTE_TICKS: 0=32nd .. 5=whole (same scale as notes)."""
+        wd = max(2, int(vh * 0.4))
+        if val >= 4:                              # half SITS ON its line...
+            c.create_line(x - vh * 1.8, y, x + vh * 1.8, y, fill=ink, width=wd)
+            top = y - vh * 0.9 if val == 4 else y  # ...the whole HANGS BELOW
+            c.create_rectangle(x - vh * 1.1, top, x + vh * 1.1, top + vh * 0.9,
+                               fill=ink, outline=ink)
+        elif val == 3:                            # quarter: the zigzag + hook
+            c.create_line(x - vh * 0.5, y - vh * 2.2, x + vh * 0.7, y - vh * 1.0,
+                          x - vh * 0.5, y + vh * 0.1, x + vh * 0.7, y + vh * 1.1,
+                          fill=ink, width=wd)
+            c.create_arc(x - vh * 0.9, y + vh * 0.9, x + vh * 0.5, y + vh * 2.3,
+                         start=40, extent=200, style="arc", outline=ink, width=wd)
+        else:                                     # 8th/16th/32nd: stem + curls
+            flags = 3 - val
+            tx, ty = x + vh * 0.8, y - vh * (0.8 + 0.7 * flags)
+            bx, by = x - vh * 0.8, y + vh * 2.0
+            c.create_line(tx, ty, bx, by, fill=ink, width=wd)
+            for k in range(flags):
+                px = tx + (bx - tx) * k * 0.25
+                py = ty + (by - ty) * k * 0.25
+                c.create_line(px, py, px - vh * 1.1, py + vh * 0.2,
+                              fill=ink, width=wd)
+                c.create_oval(px - vh * 1.5, py - vh * 0.2, px - vh * 0.7,
+                              py + vh * 0.6, fill=ink, outline=ink)
 
     def _draw_scopegrid(self, c, w, h, lv, pr, x0, y0, x1, y1, line=True,
                         colors=None) -> None:
