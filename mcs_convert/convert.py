@@ -18,9 +18,10 @@ from typing import Dict, List, Optional, Tuple
 from .audio import _allocate_voices, _note_events
 from .effects import flatten
 from .model import NoteEvent, Song, Track
-from .rct import (MODE_3TONE_NOISE, MODE_4TONE, NOTE_OFF, RctCell,
-                  RctInstrument, RctPattern, RctSong, WAVEFORM_IDS,
-                  midi_to_note)
+from .rct import (FX_NONE, FX_ORNAMENT, FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP,
+                  FX_VIBRATO, MODE_3TONE_NOISE, MODE_4TONE, NOTE_OFF, RctCell,
+                  RctInstrument, RctOrnament, RctPattern, RctSong,
+                  WAVEFORM_IDS, midi_to_note)
 
 _ROWS = 32                       # pattern length: one 4/4 bar of 32nd notes
 
@@ -42,20 +43,45 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
     rct.patterns.clear()
     rct.instruments.clear()
 
-    # -- instruments: one per waveform used (square first, max 15) ------------
-    waves: List[str] = []
+    # -- instruments: one per (waveform, shape) pair used, by usage (max 15).
+    # Shapes are the importer's per-frame instrument tables (SHAP); an
+    # instrument binds a base waveform to one. Overflow pairs fall back to
+    # their shapeless waveform instrument.
+    shapes = dict(getattr(song, "shapes", {}) or {})
+    counts: Dict[Tuple[str, int], int] = {}
     for t in song.tracks:
         if getattr(t, "kind", "tone") == "tone":
             for n in t.notes:
                 w = (n.waveform or t.waveform or "square")
-                if w in WAVEFORM_IDS and w not in waves:
-                    waves.append(w)
-    if not waves:
-        waves = ["square"]
-    inst_of: Dict[str, int] = {}
-    for i, w in enumerate(waves[:15], start=1):
-        rct.instruments[i] = RctInstrument(name=w, waveform=w, volume=15)
-        inst_of[w] = i
+                if w not in WAVEFORM_IDS:
+                    w = "square"
+                sh = (n.effects or {}).get("shape", 0)
+                if sh not in shapes:
+                    sh = 0
+                counts[(w, sh)] = counts.get((w, sh), 0) + 1
+    pairs = [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if not pairs:
+        pairs = [("square", 0)]
+    inst_of: Dict[Tuple[str, int], int] = {}
+    for i, (w, sh) in enumerate(pairs[:15], start=1):
+        nm = (shapes[sh].name if sh and shapes[sh].name else w)[:16]
+        rct.instruments[i] = RctInstrument(name=nm, waveform=w, volume=15,
+                                           shape=sh)
+        inst_of[(w, sh)] = i
+    rct.shapes = {sh: shapes[sh] for (_w, sh) in pairs[:15] if sh}
+
+    # -- ornaments (importer-captured arpeggio tables) ------------------------
+    orns = getattr(song, "ornaments", {}) or {}
+    for oi, orn in sorted(orns.items()):
+        if 1 <= oi <= 255 and orn.steps:
+            rct.ornaments[oi] = RctOrnament(name=orn.name,
+                                            steps=list(orn.steps)[:32],
+                                            loop=min(orn.loop,
+                                                     min(len(orn.steps), 32) - 1))
+
+    def _pick_inst(wave: str, sh: int) -> int:
+        return (inst_of.get((wave, sh)) or inst_of.get((wave, 0)) or
+                next(iter(inst_of.values())))
 
     # -- map tone tracks onto 3 channels; collect noise/drum hits -------------
     tone_tracks, perc = [], []
@@ -111,9 +137,29 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
         for start, dur, midi, src, eff_wave in events:
             c = cell(start, ch)
             c.note = midi_to_note(midi)
-            c.inst = inst_of.get(eff_wave or "square", 1)
+            eff = (src.effects or {}) if src is not None else {}
+            sh = eff.get("shape", 0)
+            c.inst = _pick_inst(eff_wave if eff_wave in WAVEFORM_IDS
+                                else "square", sh if sh in rct.shapes else 0)
             if src is not None and src.velocity < 100:
                 c.vol = max(1, min(16, round(src.velocity * 15 / 127) + 1))
+            # one effect column: keep the most audible of the note's captured
+            # effects (ornament chords > vibrato > slides > portamento)
+            if c.fx == FX_NONE:
+                if eff.get("orn") in rct.ornaments:
+                    c.fx, c.param = FX_ORNAMENT, eff["orn"]
+                elif "vib" in eff:
+                    sp, dp = (list(eff["vib"]) + [0, 0])[:2]
+                    c.fx = FX_VIBRATO
+                    c.param = (min(15, max(1, sp)) << 4) | min(15, max(1, dp))
+                elif "slide" in eff:
+                    step = int(eff["slide"])
+                    # AY slides are PERIOD steps: positive = pitch down
+                    c.fx = FX_SLIDE_DOWN if step > 0 else FX_SLIDE_UP
+                    c.param = max(1, min(255, abs(step)))
+                elif "porta" in eff:
+                    c.fx = FX_PORTA
+                    c.param = max(1, min(255, int(eff["porta"]) * 8))
             end = start + dur
             if end < total_ticks:
                 off = cell(end, ch)

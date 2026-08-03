@@ -41,7 +41,8 @@ from .audio import midi_to_freq
 from .mcs.reader import tick_seconds_for
 from .rct import (FX_ARP, FX_BREAK, FX_CUT, FX_DELAY, FX_NONE, FX_ORNAMENT,
                   FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP, FX_SPEED, FX_VIBRATO,
-                  FX_VOLSLIDE, NOTE_OFF, RctSong, note_to_midi)
+                  FX_VOLSLIDE, NOTE_OFF, RctSong, SHAPE_MIX_NOISE,
+                  SHAPE_MIX_TONE, WAVEFORM_IDS, note_to_midi)
 
 _CENT = 0.01                     # one cent in fractional-midi units
 
@@ -49,7 +50,8 @@ _CENT = 0.01                     # one cent in fractional-midi units
 #: is a mellow bass that sits underneath, sine mid. (The DOS exports don't use
 #: this; it's the render/preview's perceptual balance.)
 _WAVE_GAIN = {"pulse12": 1.0, "pulse25": 1.0, "pulse50": 0.92, "pulse75": 1.0,
-              "square": 0.92, "triangle": 0.6, "nestri": 0.6, "sine": 0.72}
+              "square": 0.92, "triangle": 0.6, "nestri": 0.6, "sine": 0.72,
+              "saw": 0.7}
 
 
 @dataclass
@@ -59,7 +61,11 @@ class FlatChannel:
     pitch: List[Optional[float]] = field(default_factory=list)   # frac midi | None
     vol: List[int] = field(default_factory=list)     # 0-15
     onset: List[bool] = field(default_factory=list)  # new attack this sub-tick
-    wave: List[str] = field(default_factory=list)    # waveform name ('' silent)
+    wave: List[str] = field(default_factory=list)    # waveform name ('' = tone
+    #                                                  masked; pitch may still
+    #                                                  drive mixed-in noise)
+    noise: List[bool] = field(default_factory=list)  # AY-style noise mixed in
+    #                                                  this sub-tick (shape mix)
 
 
 @dataclass
@@ -93,6 +99,20 @@ class _ChanState:
         self.orn_pos = 0
         self.vib_phase = 0.0
         self.sounding = False
+        self.shape = None                            # active RctShape
+        self.shp_pos = 0.0                           # fractional FRAME position
+        #                                              (the shape's own clock)
+
+
+def _seq_at(seq, pos: int):
+    """Sample a shape sequence at frame `pos` (loop past the end, else hold)."""
+    n = len(seq.values)
+    if pos < n:
+        return seq.values[pos]
+    if seq.loop < 0 or seq.loop >= n:
+        return seq.values[-1]
+    span = n - seq.loop
+    return seq.values[seq.loop + (pos - seq.loop) % span]
 
 
 def flatten(song: RctSong) -> FlatSong:
@@ -101,6 +121,7 @@ def flatten(song: RctSong) -> FlatSong:
     st = [_ChanState() for _ in range(4)]
     speed = max(1, song.speed)
     posmap: List[tuple] = []
+    sub_s = song.subtick_seconds                     # drives the shape clock
 
     def inst_of(c: _ChanState):
         return song.instruments.get(c.inst) or next(iter(song.instruments.values()))
@@ -162,6 +183,10 @@ def flatten(song: RctSong) -> FlatSong:
                             s.orn = ins.ornament if ins.ornament in song.ornaments else s.orn
                             if cell.note and ins.ornament:
                                 s.orn_pos = 0
+                        # a new attack restarts the instrument's shape clock
+                        s.shape = (song.shapes.get(ins.shape)
+                                   if ins.shape else None)
+                        s.shp_pos = 0.0
                         onset = True
                     if fx == FX_CUT and sub == pm:
                         s.sounding = False
@@ -171,6 +196,7 @@ def flatten(song: RctSong) -> FlatSong:
                         chans[c].vol.append(0)
                         chans[c].onset.append(False)
                         chans[c].wave.append("")
+                        chans[c].noise.append(False)
                         continue
                     # per-sub-tick pitch motion
                     if fx == FX_SLIDE_UP:
@@ -203,10 +229,42 @@ def flatten(song: RctSong) -> FlatSong:
                     if fx == FX_VOLSLIDE:
                         x, y = (pm >> 4) & 0xF, pm & 0xF
                         s.vol = min(15, s.vol + x) if x else max(0, s.vol - y)
+                    # ---- SHAP: the instrument's per-frame shape, on its OWN
+                    # fixed clock (fps), decoupled from the tempo grid --------
+                    vol_out = s.vol
+                    wave_out = inst_of(s).waveform
+                    noise_mix = False
+                    if s.shape is not None:
+                        sh = s.shape
+                        fi = int(s.shp_pos)
+                        q = sh.seqs.get("volume")
+                        if q and q.values:
+                            vol_out = round(s.vol * _seq_at(q, fi) / 15)
+                        q = sh.seqs.get("pitch")
+                        if q and q.values:
+                            pitch += _seq_at(q, fi) * _CENT
+                        q = sh.seqs.get("arp")
+                        if q and q.values:
+                            pitch += _seq_at(q, fi)
+                        q = sh.seqs.get("mix")
+                        if q and q.values:
+                            m = _seq_at(q, fi)
+                            noise_mix = bool(m & SHAPE_MIX_NOISE)
+                            if not m & SHAPE_MIX_TONE:
+                                wave_out = ""        # tone masked this frame
+                        q = sh.seqs.get("wavesel")
+                        if q and q.values:
+                            w = _seq_at(q, fi)
+                            if 0 <= w < len(WAVEFORM_IDS):
+                                wave_out = WAVEFORM_IDS[w]
+                            # 0x80|n wavetable refs: PWM/NATIVE engine feature,
+                            # previewed as the base waveform until they land
+                        s.shp_pos += sub_s * sh.fps
                     chans[c].pitch.append(pitch)
-                    chans[c].vol.append(s.vol)
+                    chans[c].vol.append(vol_out)
                     chans[c].onset.append(onset)
-                    chans[c].wave.append(inst_of(s).waveform)
+                    chans[c].wave.append(wave_out)
+                    chans[c].noise.append(noise_mix)
             row += 1
         order_pos += 1
         if brk is not None:
@@ -233,6 +291,20 @@ def render_flat(flat: FlatSong, sr: int = 44100):
         phase = 0.0
         noise_hold = 0.0
         noise_val = 0.0
+
+        def _noise_seg(a: int, b: int, pitch_val: float, amp: float) -> None:
+            """LFSR-ish noise, brightness following the pitch (high = hissy)."""
+            nonlocal noise_hold, noise_val
+            hold = max(1, int(sr / max(200.0, midi_to_freq(pitch_val) * 8)))
+            seg = np.empty(b - a, dtype=np.float32)
+            for i in range(b - a):
+                if noise_hold <= 0:
+                    noise_val = rng.uniform(-1, 1)
+                    noise_hold = hold
+                seg[i] = noise_val
+                noise_hold -= 1
+            buf[a:b] += amp * seg
+
         for s in range(n_sub):
             a = int(s * sps * sr)
             b = min(total, int((s + 1) * sps * sr))
@@ -246,23 +318,22 @@ def render_flat(flat: FlatSong, sr: int = 44100):
             w = ch.wave[s] or "square"
             gain = _WAVE_GAIN.get(w, 0.9)
             amp = 0.24 * gain * (ch.vol[s] / 15.0) ** 0.7
-            if ch.kind == "noise":
-                # brightness follows the pitch: high = hissy, low = rumbly
-                hold = max(1, int(sr / max(200.0, midi_to_freq(ch.pitch[s]) * 8)))
-                seg = np.empty(b - a, dtype=np.float32)
-                for i in range(b - a):
-                    if noise_hold <= 0:
-                        noise_val = rng.uniform(-1, 1)
-                        noise_hold = hold
-                    seg[i] = noise_val
-                    noise_hold -= 1
-                buf[a:b] += (amp * seg)
+            noise_mix = bool(ch.noise[s]) if s < len(ch.noise) else False
+            tone_on = bool(ch.wave[s])
+            if ch.kind == "noise" or (noise_mix and not tone_on):
+                # a noise channel, or an AY shape frame that masked its tone:
+                # pure noise at the frame's level
+                _noise_seg(a, b, ch.pitch[s], amp)
                 continue
+            if not tone_on:
+                continue                             # tone masked, no noise
             freq = midi_to_freq(ch.pitch[s])
             t = np.arange(b - a, dtype=np.float64)
             ph = phase + t * (freq / sr)
             phase = float(ph[-1] + freq / sr) % 1e9
             buf[a:b] += amp * _wave(np.mod(ph, 1.0), ch.wave[s] or "square")
+            if noise_mix:                            # AY noise-in-tone: the
+                _noise_seg(a, b, ch.pitch[s], amp * 0.6)   # buzz rides the tone
         # de-click: 2 ms fades at every silence boundary
         _declick(buf, sr)
 

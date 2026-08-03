@@ -819,6 +819,8 @@ def _wave_value(waveform: str, ph: float) -> float:
         return round((t + 1.0) * 7.5) / 7.5 - 1.0
     if waveform == "sine":
         return math.sin(2 * math.pi * ph)
+    if waveform == "saw":                             # AY envelope-bass ramp
+        return 2.0 * ph - 1.0
     return 1.0 if ph < 0.5 else -1.0                  # square
 
 

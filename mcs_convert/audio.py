@@ -148,6 +148,8 @@ def _wave(phase: np.ndarray, waveform: str) -> np.ndarray:
     if waveform == "nestri":                         # NES triangle: 4-bit staircase
         tri = 2.0 * np.abs(2.0 * (phase - np.floor(phase + 0.5))) - 1.0
         return (np.round((tri + 1.0) * 7.5) / 7.5 - 1.0).astype(np.float32)
+    if waveform == "saw":                            # AY envelope-bass ramp
+        return (2.0 * np.mod(phase, 1.0) - 1.0).astype(np.float32)
     return np.sin(2 * np.pi * phase).astype(np.float32)  # sine
 
 

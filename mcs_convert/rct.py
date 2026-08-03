@@ -38,9 +38,37 @@ PERF_TANDY, PERF_1VOICE, PERF_4VOICE, PERF_SBFM = 1, 2, 3, 4
 PERF_TARGETS = {PERF_TANDY: "tandy", PERF_1VOICE: "1voice",
                 PERF_4VOICE: "4voice", PERF_SBFM: "sbfm"}
 
-#: instrument waveform ids
+#: instrument waveform ids ("saw" is the AY envelope-bass timbre — the hardware
+#: envelope generator run at audio rate; appended so older indices are stable)
 WAVEFORM_IDS = ("square", "pulse12", "pulse25", "pulse50", "pulse75",
-                "triangle", "nestri", "sine")
+                "triangle", "nestri", "sine", "saw")
+
+#: SHAP sequence kinds, by wire id (index in this tuple). Each is a per-FRAME
+#: table (the shape clock, NOT the tempo grid — see RctShape.fps):
+#:   volume     0-15, scales the channel volume
+#:   pulsew     0-255 pulse width, 128 = square (SID PWM sweeps need continuity)
+#:   arp        signed semitones (absolute offsets, or accumulating when
+#:              the shape's arp_relative flag is set)
+#:   pitch      signed cents (detune/slides baked per-frame)
+#:   noisemode  chip noise mode byte (LFSR short/long, POKEY distortion, ...)
+#:   noiseper   signed offset added to the channel's noise period
+#:   mix        bit0 tone on, bit1 noise on, bit2 hardware envelope on
+#:   wavesel    0-15 = WAVEFORM_IDS index; 0x80|n = the shape's wavetable n
+#:   cutoff     0-255 log-mapped filter cutoff (SID)
+#:   resonance  0-15 filter resonance (SID)
+SHAPE_SEQ_KINDS = ("volume", "pulsew", "arp", "pitch", "noisemode",
+                   "noiseper", "mix", "wavesel", "cutoff", "resonance")
+_SEQ_SIGNED = {"arp", "noiseper"}      # s8 kinds
+_SEQ_WIDE = {"pitch"}                  # s16 kinds
+
+#: mix sequence bits
+SHAPE_MIX_TONE, SHAPE_MIX_NOISE, SHAPE_MIX_ENV = 1, 2, 4
+
+#: SHAP shape types. PCM is RESERVED for future sample instruments (MOD, PCE
+#: DDA, POKEY volume-DAC): payload would be 8-bit mono PCM + loop points,
+#: playable by the SB NATIVE engine (XT-feasible via table-mixing à la
+#: ModMaster). Not implemented yet — writers must reject it.
+SHAPE_MACRO, SHAPE_PCM = 0, 1
 
 #: effect numbers (cell fx byte) and their tracker display letters
 FX_NONE, FX_ARP, FX_SLIDE_UP, FX_SLIDE_DOWN, FX_PORTA, FX_VIBRATO, \
@@ -118,6 +146,33 @@ class RctInstrument:
     waveform: str = "square"     # one of WAVEFORM_IDS
     volume: int = 15             # default volume 0-15
     ornament: int = 0            # default ornament index (0 = none)
+    shape: int = 0               # SHAP index (0 = none): per-frame envelopes
+
+
+@dataclass
+class RctShapeSeq:
+    """One per-frame sequence inside a shape (kind names: SHAPE_SEQ_KINDS)."""
+    values: List[int] = field(default_factory=list)
+    loop: int = -1               # restart index at the end; -1 = hold last value
+    release: int = -1            # jump here on note-off; -1 = none (reserved:
+    #                              the flattener honors loop today, release when
+    #                              NES capture lands)
+
+
+@dataclass
+class RctShape:
+    """A SHAP instrument shape: per-frame macro tables (FamiTracker-style)
+    advancing on their own fixed frame clock (`fps`), decoupled from tempo —
+    the same proven pattern as the 1-voice arp clock. Covers the chip union:
+    AY/NES/GB/POKEY/SID/SN (see docs + memory/future-import-formats)."""
+    name: str = ""
+    fps: float = 50.0            # frames per second (PAL 50 / NTSC 60 / custom)
+    arp_relative: bool = False   # arp seq accumulates instead of offsetting
+    wavetables: List[List[int]] = field(default_factory=list)  # each 32 x 0-15
+    seqs: Dict[str, RctShapeSeq] = field(default_factory=dict)
+
+    def seq(self, kind: str) -> Optional[RctShapeSeq]:
+        return self.seqs.get(kind)
 
 
 @dataclass
@@ -145,6 +200,7 @@ class RctSong:
     order: List[int] = field(default_factory=lambda: [0])
     instruments: Dict[int, RctInstrument] = field(default_factory=dict)
     ornaments: Dict[int, RctOrnament] = field(default_factory=dict)
+    shapes: Dict[int, RctShape] = field(default_factory=dict)  # SHAP index -> shape
     perf: Dict[int, bytes] = field(default_factory=dict)   # PERF target -> chunk payload
 
     def __post_init__(self):
@@ -248,9 +304,11 @@ def write_rct(song: RctSong) -> bytes:
         ins = song.instruments[idx]
         if ins.waveform not in WAVEFORM_IDS:
             raise ValueError(f"instrument {idx}: unknown waveform {ins.waveform!r}")
+        # the shape byte rides AFTER the name so pre-SHAP readers (which take
+        # name at [4:20]) still parse everything they know about
         out += _chunk(b"INST", bytes([idx, WAVEFORM_IDS.index(ins.waveform),
                                       ins.volume & 0x0F, ins.ornament]) +
-                      _pad(ins.name, 16))
+                      _pad(ins.name, 16) + bytes([ins.shape]))
 
     for idx in sorted(song.ornaments):
         orn = song.ornaments[idx]
@@ -259,6 +317,9 @@ def write_rct(song: RctSong) -> bytes:
         loop = 0xFF if orn.loop < 0 else orn.loop
         out += _chunk(b"ORNM", bytes([idx, len(orn.steps), loop, 0]) +
                       bytes((s & 0xFF) for s in orn.steps))
+
+    for idx in sorted(song.shapes):
+        out += _chunk(b"SHAP", _pack_shape(idx, song.shapes[idx]))
 
     for target in sorted(song.perf):
         payload = song.perf[target]
@@ -270,6 +331,91 @@ def write_rct(song: RctSong) -> bytes:
         out += _chunk(b"PERF", payload)
 
     return bytes(out)
+
+
+def _pack_shape(idx: int, sh: RctShape) -> bytes:
+    """SHAP chunk payload: header + wavetables + sequences.
+
+    Layout: u8 index, u8 type (SHAPE_MACRO; SHAPE_PCM reserved), u16 fps in 8.8
+    fixed point, u8 flags (bit0 arp_relative), u8 n_wavetables, 2 reserved,
+    name[16], n_wavetables*32 bytes (0-15 each), u8 seq_count, then per
+    sequence: u8 kind_id, u8 length, u8 loop (0xFF none), u8 release (0xFF
+    none), then length values (u8 / s8 / s16-LE by kind)."""
+    if not 1 <= idx <= 255:
+        raise ValueError(f"shape index must be 1-255, not {idx}")
+    fps = round(max(1.0, min(255.99, sh.fps)) * 256)
+    if len(sh.wavetables) > 15:
+        raise ValueError(f"shape {idx}: at most 15 wavetables")
+    body = bytearray([idx, SHAPE_MACRO])
+    body += struct.pack("<H", fps)
+    body += bytes([1 if sh.arp_relative else 0, len(sh.wavetables), 0, 0])
+    body += _pad(sh.name, 16)
+    for w, table in enumerate(sh.wavetables):
+        if len(table) != 32 or any(not 0 <= v <= 15 for v in table):
+            raise ValueError(f"shape {idx}: wavetable {w} must be 32 values 0-15")
+        body += bytes(table)
+    seqs = [(k, s) for k, s in sh.seqs.items() if s.values]
+    body += bytes([len(seqs)])
+    for kind, seq in seqs:
+        if kind not in SHAPE_SEQ_KINDS:
+            raise ValueError(f"shape {idx}: unknown sequence kind {kind!r}")
+        n = len(seq.values)
+        if not 1 <= n <= 255:
+            raise ValueError(f"shape {idx}: {kind} needs 1-255 frames, has {n}")
+        for bound, v in ((seq.loop, "loop"), (seq.release, "release")):
+            if bound >= n:
+                raise ValueError(f"shape {idx}: {kind} {v} {bound} >= length {n}")
+        body += bytes([SHAPE_SEQ_KINDS.index(kind), n,
+                       0xFF if seq.loop < 0 else seq.loop,
+                       0xFF if seq.release < 0 else seq.release])
+        if kind in _SEQ_WIDE:
+            for v in seq.values:
+                body += struct.pack("<h", max(-32768, min(32767, v)))
+        elif kind in _SEQ_SIGNED:
+            body += bytes((v & 0xFF) for v in seq.values)
+        else:
+            body += bytes(max(0, min(255, v)) for v in seq.values)
+    return bytes(body)
+
+
+def _parse_shape(payload: bytes) -> tuple:
+    """SHAP chunk payload -> (index, RctShape)."""
+    if len(payload) < 24:
+        raise ValueError("SHAP chunk too short")
+    idx, styp = payload[0], payload[1]
+    if styp != SHAPE_MACRO:
+        raise ValueError(f"SHAP type {styp} not supported (PCM is reserved)")
+    (fps,) = struct.unpack_from("<H", payload, 2)
+    sh = RctShape(fps=fps / 256.0, arp_relative=bool(payload[4] & 1),
+                  name=_unpad(payload[8:24]))
+    off = 24
+    for _ in range(payload[5]):
+        sh.wavetables.append([min(15, b) for b in payload[off:off + 32]])
+        off += 32
+    n_seqs = payload[off]
+    off += 1
+    for _ in range(n_seqs):
+        kid, n, loop, rel = payload[off:off + 4]
+        off += 4
+        if kid >= len(SHAPE_SEQ_KINDS):
+            raise ValueError(f"SHAP sequence kind {kid} not supported")
+        kind = SHAPE_SEQ_KINDS[kid]
+        if kind in _SEQ_WIDE:
+            vals = [struct.unpack_from("<h", payload, off + 2 * i)[0]
+                    for i in range(n)]
+            off += 2 * n
+        elif kind in _SEQ_SIGNED:
+            vals = [b - 256 if b > 127 else b for b in payload[off:off + n]]
+            off += n
+        else:
+            vals = list(payload[off:off + n])
+            off += n
+        if len(vals) != n:
+            raise ValueError("SHAP sequence truncated")
+        sh.seqs[kind] = RctShapeSeq(values=vals,
+                                    loop=-1 if loop == 0xFF else loop,
+                                    release=-1 if rel == 0xFF else rel)
+    return idx, sh
 
 
 def make_perf(target: int, divider: int, samps_per_sub: int, total_subs: int,
@@ -369,12 +515,16 @@ def read_rct(data: bytes) -> RctSong:
                 name=_unpad(payload[4:20]),
                 waveform=WAVEFORM_IDS[payload[1]]
                 if payload[1] < len(WAVEFORM_IDS) else "square",
-                volume=payload[2] & 0x0F, ornament=payload[3])
+                volume=payload[2] & 0x0F, ornament=payload[3],
+                shape=payload[20] if len(payload) > 20 else 0)
         elif kind == b"ORNM":
             length, loop = payload[1], payload[2]
             steps = [s - 256 if s > 127 else s for s in payload[4:4 + length]]
             song.ornaments[payload[0]] = RctOrnament(
                 steps=steps, loop=-1 if loop == 0xFF else loop)
+        elif kind == b"SHAP":
+            sidx, shape = _parse_shape(payload)
+            song.shapes[sidx] = shape
         elif kind == b"PERF":
             song.perf[payload[0]] = payload
         # unknown chunks: skipped

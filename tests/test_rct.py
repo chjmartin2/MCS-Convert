@@ -56,6 +56,64 @@ def test_all_fields_survive():
     assert len(p["stream"]) == 97
 
 
+def _demo_shape() -> R.RctShape:
+    sh = R.RctShape(name="ay-snare", fps=50.0, arp_relative=False)
+    sh.wavetables = [[(i * 15) // 31 for i in range(32)]]        # a ramp table
+    sh.seqs["volume"] = R.RctShapeSeq(values=[15, 12, 9, 6, 3, 1, 0], loop=-1)
+    sh.seqs["mix"] = R.RctShapeSeq(
+        values=[R.SHAPE_MIX_TONE | R.SHAPE_MIX_NOISE] * 3 + [R.SHAPE_MIX_TONE],
+        loop=3)
+    sh.seqs["pitch"] = R.RctShapeSeq(values=[0, -35, -70, -1200], loop=3,
+                                     release=2)
+    sh.seqs["arp"] = R.RctShapeSeq(values=[0, 12, -5], loop=0)
+    sh.seqs["pulsew"] = R.RctShapeSeq(values=[128, 96, 64], loop=-1)
+    return sh
+
+
+def test_shape_roundtrip_and_fields():
+    s = _demo_song()
+    s.shapes[1] = _demo_shape()
+    s.instruments[1].shape = 1
+    a = R.write_rct(s)
+    s2 = R.read_rct(a)
+    assert R.write_rct(s2) == a                       # byte-exact re-encode
+    sh = s2.shapes[1]
+    assert sh.name == "ay-snare" and abs(sh.fps - 50.0) < 1 / 256
+    assert sh.wavetables == [[(i * 15) // 31 for i in range(32)]]
+    assert sh.seqs["volume"].values == [15, 12, 9, 6, 3, 1, 0]
+    assert sh.seqs["volume"].loop == -1
+    assert sh.seqs["mix"].loop == 3
+    assert sh.seqs["pitch"].values == [0, -35, -70, -1200]      # s16 survives
+    assert sh.seqs["pitch"].release == 2
+    assert sh.seqs["arp"].values == [0, 12, -5]                 # s8 survives
+    assert s2.instruments[1].shape == 1
+    assert s2.instruments[2].shape == 0
+
+
+def test_shape_validation():
+    s = _demo_song()
+    bad = R.RctShape()
+    bad.seqs["volume"] = R.RctShapeSeq(values=[15] * 300)       # > 255 frames
+    s.shapes[1] = bad
+    with pytest.raises(ValueError):
+        R.write_rct(s)
+    bad2 = R.RctShape(wavetables=[[0] * 31])                    # not 32 entries
+    s.shapes[1] = bad2
+    with pytest.raises(ValueError):
+        R.write_rct(s)
+
+
+def test_pre_shape_reader_still_parses_inst_name():
+    # the shape byte rides after the 16-byte name: name still at [4:20]
+    s = _demo_song()
+    s.instruments[1].shape = 3
+    s.shapes[3] = _demo_shape()
+    data = R.write_rct(s)
+    s2 = R.read_rct(data)
+    assert s2.instruments[1].name == "lead"
+    assert s2.instruments[1].shape == 3
+
+
 def test_note_helpers():
     assert R.note_name(0) == "..." and R.note_name(R.NOTE_OFF) == "==="
     assert R.note_name(R.midi_to_note(60)) == "C-4"   # middle C

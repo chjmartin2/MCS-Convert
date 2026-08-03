@@ -22,11 +22,20 @@ match the row rate best — so converted songs play at their original speed.
 
 from __future__ import annotations
 
+import math
 import struct
 from typing import Dict, List, Optional, Tuple
 
 from . import drums
+from .audio import midi_to_freq
 from .model import NoteEvent, Song, Track
+from .rct import (RctOrnament, RctShape, RctShapeSeq, SHAPE_MIX_NOISE,
+                  SHAPE_MIX_TONE)
+
+#: ZX Spectrum AY clock / 16: tone period = _AY_TONE_HZ / frequency. Tone
+#: deviations in sample tables are PERIOD units, so their cents value depends
+#: on the note — shapes bake them against the sample's median usage pitch.
+_AY_TONE_HZ = 110837.5
 
 # Two signatures exist in the wild for the same header layout: ProTracker's own,
 # and Vortex Tracker II's (e.g. "Vortex Tracker II 1.0 module: ...").
@@ -66,6 +75,7 @@ class _Channel:
         self.sample = 1              # current PT3 sample (instrument table)
         self.last_noise = None       # last noise period set on this channel
         self.envelope = None         # active hardware-envelope shape (None = off)
+        self.env_period = 0          # last hardware-envelope period set with it
         self.volume = 15             # channel volume 0-15 ($C1-$CF)
         self.notes: List[Tuple] = []             # (row, note_index, sample, noise, fx)
         self.offs: List[int] = []                # rows where the channel went silent
@@ -81,6 +91,8 @@ class _Channel:
             eff["orn"] = self.ornament
         if self.envelope is not None:
             eff["env"] = self.envelope
+            if self.env_period:
+                eff["envper"] = self.env_period
         self.notes.append((row, index + orn_base, self.sample, self.last_noise,
                            self.volume, eff))
 
@@ -144,6 +156,7 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
             continue
         if 0x11 <= b <= 0x1F:                        # envelope shape + period + sample
             ch.envelope = b & 0x0F                   # the hardware-envelope shape
+            ch.env_period = (data[pos] << 8) | data[pos + 1]   # big-endian
             ch.sample = data[pos + 3] // 2
             pos += 4
             continue
@@ -163,6 +176,7 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
             continue
         if 0xB2 <= b <= 0xBF:                        # envelope shape + period
             ch.envelope = (b - 0xB1) & 0x0F
+            ch.env_period = (data[pos] << 8) | data[pos + 1]   # big-endian
             pos += 2
             continue
         if 0xC1 <= b <= 0xCF:                        # channel volume 1-15
@@ -284,6 +298,59 @@ def _sample_audible_ticks(data: bytes, idx: int, ticks_per_row: int,
     return max(1, -(-frames * ticks_per_row // delay))     # ceil
 
 
+def _sample_shape(data: bytes, idx: int, notes_used) -> Optional[RctShape]:
+    """PT3 sample `idx` -> an RctShape (per-frame volume / tone+noise mix /
+    tone-deviation cents), or None when the table is a flat full-volume pure
+    tone (nothing worth carrying). Frame layout per line (4 bytes, verified
+    fields only): b1 = [7:noise off][4:tone off][3-0: amplitude], b2/b3 =
+    signed 16-bit tone deviation in AY period units. Deviations convert to
+    cents against the sample's MEDIAN usage note (period units are
+    pitch-relative on the AY)."""
+    if not 0 <= idx < 32:
+        return None
+    addr = _u16(data, 0x69 + idx * 2)
+    if not 0 < addr < len(data) - 2:
+        return None
+    loop = data[addr]
+    length = min(data[addr + 1], (len(data) - addr - 2) // 4)
+    if length <= 0:
+        return None
+    mid = (sorted(notes_used)[len(notes_used) // 2] + 24) if notes_used else 57
+    ref_p = max(1.0, _AY_TONE_HZ / midi_to_freq(mid))
+    vols, mixes, cents = [], [], []
+    for k in range(min(length, 255)):
+        b1 = data[addr + 2 + k * 4 + 1]
+        vols.append(b1 & 0x0F)
+        mixes.append((0 if b1 & 0x10 else SHAPE_MIX_TONE) |
+                     (0 if b1 & 0x80 else SHAPE_MIX_NOISE))
+        t = struct.unpack_from("<h", data, addr + 2 + k * 4 + 2)[0]
+        if ref_p + t > 0:
+            c = -1200.0 * math.log2((ref_p + t) / ref_p)
+        else:
+            c = 1200.0
+        cents.append(max(-32767, min(32767, round(c))))
+    flat_vol = all(v == 15 for v in vols)
+    tone_only = all(m == SHAPE_MIX_TONE for m in mixes)
+    no_pitch = all(abs(c) < 5 for c in cents)
+    if flat_vol and tone_only and no_pitch:
+        return None                                  # a plain square: no shape
+    lp = min(loop, len(vols) - 1)
+    sh = RctShape(name=f"pt3-s{idx}"[:16], fps=50.0)
+    sh.seqs["volume"] = RctShapeSeq(values=vols, loop=lp)
+    if not tone_only:
+        sh.seqs["mix"] = RctShapeSeq(values=mixes, loop=lp)
+    if not no_pitch:
+        sh.seqs["pitch"] = RctShapeSeq(values=cents, loop=lp)
+    return sh
+
+
+#: hardware-envelope shapes that REPEAT (the env-bass recipe: the generator
+#: runs at audio rate and the ear hears its waveform). 8/12 ramp = saw,
+#: 10/14 alternate = triangle. One-shot shapes (0-7, 9, 11, 13, 15) are
+#: volume decays/holds, not timbres.
+_ENV_SAW, _ENV_TRI = (8, 12), (10, 14)
+
+
 def parse_pt3(data: bytes, percussion: str = "pitched",
               drum_sound: str = "auto",
               shape_durations: bool = False,
@@ -372,6 +439,27 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
         for row_, idx, sample, *_rest in ch.notes:
             usage.setdefault(sample, set()).add(idx)
 
+    # ---- FIDELITY CAPTURE: sample tables -> shapes, ornament tables ---------
+    # PT3 "samples" ARE per-frame instrument shapes (volume envelope, noise-in-
+    # tone mix, tone detune) — exactly what the SHAP chunk stores. Ornaments
+    # are the AY arpeggio tables; kept whole (steps at 50 Hz) for the
+    # tracker's Oxx effect. Both ride on the universal Song for song_to_rct.
+    for sample, notes_used in sorted(usage.items()):
+        if 0 < sample < 32:
+            shape = _sample_shape(data, sample, notes_used)
+            if shape is not None:
+                song.shapes[sample] = shape
+    for i in range(1, 16):
+        addr = _u16(data, 0xA9 + i * 2)
+        if 0 < addr < len(data) - 2 and data[addr + 1] > 0:
+            o_loop = data[addr]
+            steps = [b - 256 if b > 127 else b
+                     for b in data[addr + 2:addr + 2 + min(data[addr + 1], 32)]]
+            if steps and any(steps):
+                song.ornaments[i] = RctOrnament(
+                    name=f"pt3-orn{i}", steps=steps,
+                    loop=min(o_loop, len(steps) - 1))
+
     def is_drum(sample: int) -> bool:
         noise_duty, tone_duty = _sample_noise(data, sample)
         if noise_duty <= 0.5:
@@ -444,11 +532,18 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
                 effects.setdefault("aynoise", noise)   # explicit AY noise period
             if sample and sample != 1:
                 effects.setdefault("sampfx", sample)   # non-default instrument
+            if sample in song.shapes:
+                effects.setdefault("shape", sample)    # per-frame shape link
+            # env-bass: a REPEATING hardware-envelope shape at audio rate IS
+            # the timbre (saw or triangle), not a volume contour
+            env = effects.get("env")
+            wave = ("saw" if env in _ENV_SAW else
+                    "triangle" if env in _ENV_TRI else "")
             track.add(NoteEvent(start_tick=row * ticks_per_row,
                                 duration_ticks=dur, midi_note=midi,
                                 velocity=max(10, round(volume * 100 / 15)),
                                 percussive=(is_drum_note and percussion == "mark"),
-                                effects=effects))
+                                waveform=wave, effects=effects))
         track.meta["noise_cmds"] = ch.noise_cmds
         track.meta["drum_notes"] = drum_count
         if track.notes:

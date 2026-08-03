@@ -46,8 +46,9 @@ KIND_NOISE = "noise"        # an LFSR noise voice (NES noise channel, AY noise)
 KIND_DRUM = "drum"          # synthesized percussion clicks (legacy percussive path)
 
 #: All waveform names the synth understands (see module docstring).
+#: "saw" = the AY envelope-bass ramp (hardware envelope at audio rate).
 WAVEFORMS = ("square", "triangle", "sine", "nestri",
-             "pulse12", "pulse25", "pulse50", "pulse75", "noise")
+             "pulse12", "pulse25", "pulse50", "pulse75", "noise", "saw")
 
 
 @dataclass
@@ -110,6 +111,13 @@ class Song:
     # Positional annotations for the tracker's event column: (start_tick, staff_name, label),
     # e.g. a mid-staff clef change. Not sounded — a diagnostic marker.
     events: List[tuple] = field(default_factory=list)
+    # Instrument shapes captured by importers (index -> rct.RctShape): per-frame
+    # volume/mix/pitch/... macro tables. Notes reference one via
+    # effects["shape"]; song_to_rct carries them into the .RCT SHAP chunks.
+    shapes: dict = field(default_factory=dict)
+    # Importer-captured arpeggio tables (index -> rct.RctOrnament); notes
+    # reference one via effects["orn"].
+    ornaments: dict = field(default_factory=dict)
 
     def add_track(self, track: Track) -> Track:
         self.tracks.append(track)
