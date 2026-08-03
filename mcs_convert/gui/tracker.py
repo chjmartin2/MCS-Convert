@@ -99,6 +99,10 @@ class TrackerApp:
         self.vizpack = viz.VizPack(root, ["CH1", "CH2", "CH3", "NSE"])
         self._dos_win = None
         self._periods = None
+        self._src_song = None        # the imported universal Song (keeps the
+        #                              raw PT3 bytes / NSF frame log so the
+        #                              Export Center's optimizers can re-fit)
+        self._src_edited = False     # tracker edited since that import
         self._build_ui()
         self._bind_keys()
         if path:
@@ -330,6 +334,7 @@ class TrackerApp:
         if len(self._undo) > 100:
             self._undo.pop(0)
         self._redo.clear()
+        self._src_edited = True      # the kept import source no longer matches
 
     def undo(self):
         if not self._undo:
@@ -758,6 +763,13 @@ class TrackerApp:
         adapter = _ExportHost(self)
         adapter.song = rct_to_universal(self.song)
         adapter.song.tempo_tick_seconds = self.song.subtick_seconds * 4.0
+        # reattach the kept import source: the Optimize buttons re-quantize
+        # from the raw module/frame-log, which the RctSong itself can't carry
+        if self._src_song is not None:
+            for attr in ("pt3_source", "nsf_frames"):
+                if hasattr(self._src_song, attr):
+                    setattr(adapter.song, attr, getattr(self._src_song, attr))
+            adapter.song.source_edited = self._src_edited
         ExportDialog(adapter)
 
     def _load_universal(self, song, label: str = ""):
@@ -766,12 +778,19 @@ class TrackerApp:
         snapshot first, so Ctrl+Z restores the pre-retrack tracker)."""
         from ..convert import song_to_rct
         self._checkpoint()
-        keep_bpm = self.song.subtick_us
+        old_tick = self.song.subtick_seconds * 4.0
+        new_tick = getattr(song, "tempo_tick_seconds", 0) or 0
+        # a plain retrack keeps the tracker's EXACT BPM (the export grid is
+        # just its MCS snap); but when the export center re-stamped the tempo
+        # (Optimize / a deliberate tempo change), the new tempo must win
+        keep_bpm = (self.song.subtick_us if not new_tick or
+                    abs(new_tick - old_tick) / old_tick < 0.005 else 0)
         self.song = song_to_rct(song, tempo_byte0=self.song.tempo_byte0,
                                 title=self.song.title)
-        if keep_bpm:                                 # retrack preserves the BPM
+        if keep_bpm:                                 # same tempo: keep it exact
             self.song.subtick_us = keep_bpm
             self.song.tempo_byte0 = self.song.mcs_tempo_byte()
+        self._src_edited = False     # tracker content is module-derived again
         self.cur_pat = self.song.order[0]
         self.row = self.chan = 0
         self._sync_settings()
@@ -971,6 +990,7 @@ class TrackerApp:
         self.stop()
         self.song = R.RctSong()
         self.path = None
+        self._src_song = None
         self.cur_pat = self.row = self.chan = self.field = 0
         self._sync_settings()
         self.refresh()
@@ -988,6 +1008,7 @@ class TrackerApp:
             messagebox.showerror("Open", str(exc))
             return
         self.path = path
+        self._src_song = None        # a .rct has no requant source module
         self.cur_pat = self.song.order[0] if self.song.order else 0
         self.row = self.chan = self.field = 0
         self._sync_settings()
@@ -1000,11 +1021,19 @@ class TrackerApp:
             self.stop()
             _ImportDialog(self, p)
 
-    def _load_import(self, rct_song, source: str):
-        """Called by the import dialog with a finished RctSong."""
+    def _load_import(self, rct_song, source: str, src_song=None):
+        """Called by the import dialog with a finished RctSong. `src_song` is
+        the universal Song straight from the importer — kept when it carries a
+        re-quantizable source (raw PT3 bytes / NSF frame log) so the Export
+        Center's Optimize buttons keep working after the module became
+        tracker patterns."""
         self._checkpoint()
         self.song = rct_song
         self.path = None
+        self._src_song = src_song if src_song is not None and (
+            hasattr(src_song, "pt3_source") or
+            hasattr(src_song, "nsf_frames")) else None
+        self._src_edited = False
         self.cur_pat = self.song.order[0]
         self.row = self.chan = 0
         self.mute = [False] * 4
@@ -1329,7 +1358,8 @@ class _ImportDialog(tk.Toplevel):
         except Exception as exc:
             messagebox.showerror("Import", str(exc))
             return
-        self.app._load_import(rct, self.path.rsplit("/", 1)[-1])
+        self.app._load_import(rct, self.path.rsplit("/", 1)[-1],
+                              src_song=_song)
         self.destroy()
 
 

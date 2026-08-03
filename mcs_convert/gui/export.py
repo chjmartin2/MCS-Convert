@@ -214,6 +214,13 @@ class ExportDialog(tk.Toplevel):
                                    font=("TkDefaultFont", 8))
         self.size_label.pack(side="left", padx=(12, 0))
         row += 1
+        if can_requant and getattr(self.song, "source_edited", False):
+            tk.Label(self, text="⚠ Optimize re-quantizes the ORIGINAL import — "
+                                "tracker edits since import are not included",
+                     bg=_BG, fg="#e0a030", font=("TkDefaultFont", 8),
+                     anchor="w").grid(row=row, column=0, columnspan=3,
+                                      sticky="w", padx=8)
+            row += 1
 
         btns = tk.Frame(self, bg=_BG)
         btns.grid(row=row, column=0, columnspan=3, sticky="we", padx=8, pady=8)
