@@ -93,6 +93,92 @@ def test_convert_binds_shapes_ornaments_and_fx():
     assert rct.patterns[0].cell(8, 0).inst == saw[0]       # env-bass timbre
 
 
+# ---- VT2 engine fidelity (researched semantics, pt3_lib.c/zxtune) ----------
+
+def _synth_pt3_sample(loop, lines):
+    """A minimal data blob where sample 1 lives at 0x100: [loop][len][lines]."""
+    data = bytearray(0x200)
+    data[0x69 + 2] = 0x00
+    data[0x69 + 3] = 0x01                            # ptr -> 0x0100
+    data[0x100] = loop
+    data[0x101] = len(lines)
+    for k, (b0, b1, t) in enumerate(lines):
+        o = 0x102 + k * 4
+        data[o], data[o + 1] = b0, b1
+        data[o + 2:o + 4] = int(t).to_bytes(2, "little", signed=True)
+    return bytes(data)
+
+
+def test_amplitude_slide_bakes_decay():
+    from mcs_convert.pt3 import _sample_shape
+    # one line: slide-down enabled (b0=0x81), tone on / noise off / amp 15
+    sh = _sample_shape(_synth_pt3_sample(0, [(0x81, 0x8F, 0)]), 1, {33})
+    v = sh.seqs["volume"]
+    assert v.values[0] == 14                         # slide applies frame 1
+    assert v.values[-1] == 0 and v.loop == -1        # decays, holds silence
+    assert v.values == sorted(v.values, reverse=True)
+    assert len(v.values) == 15                       # 14..0, steady tail cut
+
+
+def test_tone_accumulate_bakes_sweep():
+    from mcs_convert.pt3 import _sample_shape
+    # b1 = noise off | tone-ACCUMULATE | amp 15; tone dev -2 each frame
+    sh = _sample_shape(_synth_pt3_sample(0, [(0x01, 0xCF, -2)]), 1, {33})
+    c = sh.seqs["pitch"].values
+    assert c[0] > 0 and c[1] > c[0] and c[2] > c[1]  # a rising sweep, not flat
+
+
+def test_noise_deviation_captured():
+    from mcs_convert.pt3 import _sample_shape
+    # noise ON (b1 bit7=0), amp 15, b0 deviation +3 -> bits5-1 = 3
+    sh = _sample_shape(_synth_pt3_sample(0, [(3 << 1 | 1, 0x0F, 0)]), 1, {33})
+    assert sh.seqs["noiseper"].values[0] == 3
+
+
+def test_ornament_fps_clock_decoupled():
+    s = R.RctSong(tempo_byte0=0x80, speed=4)
+    s.subtick_us = 20000                             # 50 sub-ticks/second
+    pat = R.RctPattern(rows=8)
+    pat.cell(0, 0).note = R.midi_to_note(60)
+    pat.cell(0, 0).inst = 1
+    pat.cell(0, 0).fx, pat.cell(0, 0).param = R.FX_ORNAMENT, 1
+    s.patterns = {0: pat}
+    s.order = [0]
+    s.instruments = {1: R.RctInstrument()}
+    s.ornaments = {1: R.RctOrnament(steps=[0, 12], loop=0, fps=25.0)}
+    p = flatten(s).channels[0].pitch                 # 25 fps = step every 2 subs
+    base = p[0]
+    assert [x - base for x in p[:6]] == [0, 0, 12, 12, 0, 0]
+
+
+def test_gate_effect_chops_the_note():
+    s = R.RctSong(tempo_byte0=0x80, speed=4)
+    pat = R.RctPattern(rows=4)
+    pat.cell(0, 0).note = R.midi_to_note(60)
+    pat.cell(0, 0).inst = 1
+    pat.cell(0, 0).fx, pat.cell(0, 0).param = R.FX_GATE, 0x21   # 2 on, 1 off
+    s.patterns = {0: pat}
+    s.order = [0]
+    s.instruments = {1: R.RctInstrument()}
+    p = flatten(s).channels[0].pitch
+    on = [x is not None for x in p[:6]]
+    assert on == [True, True, False, True, True, False]
+
+
+def test_ornament_fps_roundtrips_and_legacy_reads():
+    s = R.RctSong()
+    s.ornaments[1] = R.RctOrnament(steps=[0, 4, 7], loop=0, fps=50.0)
+    s2 = R.read_rct(R.write_rct(s))
+    assert abs(s2.ornaments[1].fps - 50.0) < 1 / 256
+    assert s2.ornaments[1].steps == [0, 4, 7]
+    # a pre-fps ORNM chunk (no u16 fps) still reads, fps defaults to 0
+    import struct as _st
+    legacy = bytes([2, 3, 0, 0]) + bytes([0, 4, 7])
+    data = R.write_rct(R.RctSong()) + b"ORNM" + _st.pack("<I", len(legacy)) + legacy
+    s3 = R.read_rct(data)
+    assert s3.ornaments[2].steps == [0, 4, 7] and s3.ornaments[2].fps == 0.0
+
+
 def test_pt3_capture_on_real_modules():
     files = glob.glob(os.path.join(SAMPLES, "*.pt3"))
     if not files:

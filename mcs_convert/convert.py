@@ -18,9 +18,9 @@ from typing import Dict, List, Optional, Tuple
 from .audio import _allocate_voices, _note_events
 from .effects import flatten
 from .model import NoteEvent, Song, Track
-from .rct import (FX_NONE, FX_ORNAMENT, FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP,
-                  FX_VIBRATO, MODE_3TONE_NOISE, MODE_4TONE, NOTE_OFF, RctCell,
-                  RctInstrument, RctOrnament, RctPattern, RctSong,
+from .rct import (FX_GATE, FX_NONE, FX_ORNAMENT, FX_PORTA, FX_SLIDE_DOWN,
+                  FX_SLIDE_UP, MODE_3TONE_NOISE, MODE_4TONE, NOTE_OFF,
+                  RctCell, RctInstrument, RctOrnament, RctPattern, RctSong,
                   WAVEFORM_IDS, midi_to_note)
 
 _ROWS = 32                       # pattern length: one 4/4 bar of 32nd notes
@@ -74,10 +74,10 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
     orns = getattr(song, "ornaments", {}) or {}
     for oi, orn in sorted(orns.items()):
         if 1 <= oi <= 255 and orn.steps:
-            rct.ornaments[oi] = RctOrnament(name=orn.name,
-                                            steps=list(orn.steps)[:32],
-                                            loop=min(orn.loop,
-                                                     min(len(orn.steps), 32) - 1))
+            rct.ornaments[oi] = RctOrnament(
+                name=orn.name, steps=list(orn.steps)[:64],
+                loop=min(orn.loop, min(len(orn.steps), 64) - 1),
+                fps=getattr(orn, "fps", 0.0))
 
     def _pick_inst(wave: str, sh: int) -> int:
         return (inst_of.get((wave, sh)) or inst_of.get((wave, 0)) or
@@ -148,10 +148,13 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
             if c.fx == FX_NONE:
                 if eff.get("orn") in rct.ornaments:
                     c.fx, c.param = FX_ORNAMENT, eff["orn"]
-                elif "vib" in eff:
-                    sp, dp = (list(eff["vib"]) + [0, 0])[:2]
-                    c.fx = FX_VIBRATO
-                    c.param = (min(15, max(1, sp)) << 4) | min(15, max(1, dp))
+                elif "gate" in eff:
+                    # PT3 on/off channel gate, frames at 50 Hz -> sub-ticks
+                    on_f, off_f = (list(eff["gate"]) + [1, 1])[:2]
+                    scale = (4.0 / tick_s) / 50.0 if tick_s > 0 else 1.0
+                    on_s = min(15, max(1, round(on_f * scale)))
+                    off_s = min(15, max(1, round(off_f * scale)))
+                    c.fx, c.param = FX_GATE, (on_s << 4) | off_s
                 elif "slide" in eff:
                     step = int(eff["slide"])
                     # AY slides are PERIOD steps: positive = pitch down

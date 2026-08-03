@@ -39,10 +39,10 @@ import numpy as np
 
 from .audio import midi_to_freq
 from .mcs.reader import tick_seconds_for
-from .rct import (FX_ARP, FX_BREAK, FX_CUT, FX_DELAY, FX_NONE, FX_ORNAMENT,
-                  FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP, FX_SPEED, FX_VIBRATO,
-                  FX_VOLSLIDE, NOTE_OFF, RctSong, SHAPE_MIX_NOISE,
-                  SHAPE_MIX_TONE, WAVEFORM_IDS, note_to_midi)
+from .rct import (FX_ARP, FX_BREAK, FX_CUT, FX_DELAY, FX_GATE, FX_NONE,
+                  FX_ORNAMENT, FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP, FX_SPEED,
+                  FX_VIBRATO, FX_VOLSLIDE, NOTE_OFF, RctSong, SHAPE_MIX_ENV,
+                  SHAPE_MIX_NOISE, SHAPE_MIX_TONE, WAVEFORM_IDS, note_to_midi)
 
 _CENT = 0.01                     # one cent in fractional-midi units
 
@@ -66,6 +66,8 @@ class FlatChannel:
     #                                                  drive mixed-in noise)
     noise: List[bool] = field(default_factory=list)  # AY-style noise mixed in
     #                                                  this sub-tick (shape mix)
+    nper: List[int] = field(default_factory=list)    # noise-period offset from
+    #                                                  the shape (drum sweeps)
 
 
 @dataclass
@@ -102,6 +104,9 @@ class _ChanState:
         self.shape = None                            # active RctShape
         self.shp_pos = 0.0                           # fractional FRAME position
         #                                              (the shape's own clock)
+        self.orn_frac = 0.0                          # fps-ornament frame pos
+        self.gate = None                             # (on, off) sub-ticks or None
+        self.gate_pos = 0
 
 
 def _seq_at(seq, pos: int):
@@ -152,6 +157,10 @@ def flatten(song: RctSong) -> FlatSong:
                 if fx == FX_ORNAMENT:
                     s.orn = pm if pm in song.ornaments else 0
                     s.orn_pos = 0
+                    s.orn_frac = 0.0
+                if fx == FX_GATE:                    # Gxy: x on / y off, repeats
+                    s.gate = (((pm >> 4) & 0xF) or 1, (pm & 0xF) or 1)
+                    s.gate_pos = 0
                 delay = pm if fx == FX_DELAY else 0
                 trigger = cell.note not in (0, NOTE_OFF)
                 if cell.note == NOTE_OFF:
@@ -177,7 +186,10 @@ def flatten(song: RctSong) -> FlatSong:
                         s.target = None
                         s.sounding = True
                         s.orn_pos = 0
+                        s.orn_frac = 0.0
                         s.vib_phase = 0.0
+                        if cell.fx != FX_GATE:       # a new note clears the gate
+                            s.gate = None
                         ins = inst_of(s)
                         if cell.fx != FX_ORNAMENT:   # explicit Oxx wins this row
                             s.orn = ins.ornament if ins.ornament in song.ornaments else s.orn
@@ -197,7 +209,20 @@ def flatten(song: RctSong) -> FlatSong:
                         chans[c].onset.append(False)
                         chans[c].wave.append("")
                         chans[c].noise.append(False)
+                        chans[c].nper.append(0)
                         continue
+                    if s.gate is not None:           # Gxy: the OFF half hard-
+                        on_g, off_g = s.gate         # mutes (PT3 "vibrato");
+                        gph = s.gate_pos % (on_g + off_g)
+                        s.gate_pos += 1              # clocks freeze while muted
+                        if gph >= on_g:
+                            chans[c].pitch.append(None)
+                            chans[c].vol.append(0)
+                            chans[c].onset.append(onset)
+                            chans[c].wave.append("")
+                            chans[c].noise.append(False)
+                            chans[c].nper.append(0)
+                            continue
                     # per-sub-tick pitch motion
                     if fx == FX_SLIDE_UP:
                         s.midi += pm * 4 * _CENT
@@ -216,12 +241,18 @@ def flatten(song: RctSong) -> FlatSong:
                     if s.orn in song.ornaments:
                         orn = song.ornaments[s.orn]
                         steps = orn.steps
-                        i = s.orn_pos
+                        # fps ornaments (PT3: 50 Hz) step on their OWN clock,
+                        # decoupled from tempo; fps=0 keeps the legacy
+                        # one-step-per-sub-tick tracker behavior
+                        i = int(s.orn_frac) if orn.fps > 0 else s.orn_pos
                         if i >= len(steps):
                             i = (len(steps) - 1 if orn.loop < 0 else
                                  orn.loop + (i - orn.loop) % (len(steps) - orn.loop))
                         pitch += steps[min(i, len(steps) - 1)]
-                        s.orn_pos += 1
+                        if orn.fps > 0:
+                            s.orn_frac += sub_s * orn.fps
+                        else:
+                            s.orn_pos += 1
                     if fx == FX_VIBRATO:
                         x, y = (pm >> 4) & 0xF, pm & 0xF
                         s.vib_phase += x / 32.0
@@ -234,24 +265,35 @@ def flatten(song: RctSong) -> FlatSong:
                     vol_out = s.vol
                     wave_out = inst_of(s).waveform
                     noise_mix = False
+                    nper_out = 0
                     if s.shape is not None:
                         sh = s.shape
                         fi = int(s.shp_pos)
+                        env_line = False
+                        q = sh.seqs.get("mix")
+                        if q and q.values:
+                            m = _seq_at(q, fi)
+                            noise_mix = bool(m & SHAPE_MIX_NOISE)
+                            env_line = bool(m & SHAPE_MIX_ENV)
+                            if not m & SHAPE_MIX_TONE:
+                                wave_out = ""        # tone masked this frame
                         q = sh.seqs.get("volume")
                         if q and q.values:
-                            vol_out = round(s.vol * _seq_at(q, fi) / 15)
+                            if env_line and wave_out in ("saw", "triangle"):
+                                pass                 # the hardware ENVELOPE
+                                #                      drives loudness, not the
+                                #                      sample level (env-bass)
+                            else:
+                                vol_out = round(s.vol * _seq_at(q, fi) / 15)
                         q = sh.seqs.get("pitch")
                         if q and q.values:
                             pitch += _seq_at(q, fi) * _CENT
                         q = sh.seqs.get("arp")
                         if q and q.values:
                             pitch += _seq_at(q, fi)
-                        q = sh.seqs.get("mix")
+                        q = sh.seqs.get("noiseper")
                         if q and q.values:
-                            m = _seq_at(q, fi)
-                            noise_mix = bool(m & SHAPE_MIX_NOISE)
-                            if not m & SHAPE_MIX_TONE:
-                                wave_out = ""        # tone masked this frame
+                            nper_out = _seq_at(q, fi)
                         q = sh.seqs.get("wavesel")
                         if q and q.values:
                             w = _seq_at(q, fi)
@@ -265,6 +307,7 @@ def flatten(song: RctSong) -> FlatSong:
                     chans[c].onset.append(onset)
                     chans[c].wave.append(wave_out)
                     chans[c].noise.append(noise_mix)
+                    chans[c].nper.append(nper_out)
             row += 1
         order_pos += 1
         if brk is not None:
@@ -320,10 +363,14 @@ def render_flat(flat: FlatSong, sr: int = 44100):
             amp = 0.24 * gain * (ch.vol[s] / 15.0) ** 0.7
             noise_mix = bool(ch.noise[s]) if s < len(ch.noise) else False
             tone_on = bool(ch.wave[s])
+            # noise brightness follows pitch, darkened/brightened by the
+            # shape's per-frame noise-period offset (AY R6 sweeps: ~2
+            # semitones of brightness per period step)
+            npitch = ch.pitch[s] - 2.0 * (ch.nper[s] if s < len(ch.nper) else 0)
             if ch.kind == "noise" or (noise_mix and not tone_on):
                 # a noise channel, or an AY shape frame that masked its tone:
                 # pure noise at the frame's level
-                _noise_seg(a, b, ch.pitch[s], amp)
+                _noise_seg(a, b, npitch, amp)
                 continue
             if not tone_on:
                 continue                             # tone masked, no noise
@@ -333,7 +380,7 @@ def render_flat(flat: FlatSong, sr: int = 44100):
             phase = float(ph[-1] + freq / sr) % 1e9
             buf[a:b] += amp * _wave(np.mod(ph, 1.0), ch.wave[s] or "square")
             if noise_mix:                            # AY noise-in-tone: the
-                _noise_seg(a, b, ch.pitch[s], amp * 0.6)   # buzz rides the tone
+                _noise_seg(a, b, npitch, amp * 0.6)  # buzz rides the tone
         # de-click: 2 ms fades at every silence boundary
         _declick(buf, sr)
 

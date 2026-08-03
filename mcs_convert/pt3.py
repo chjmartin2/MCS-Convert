@@ -29,8 +29,8 @@ from typing import Dict, List, Optional, Tuple
 from . import drums
 from .audio import midi_to_freq
 from .model import NoteEvent, Song, Track
-from .rct import (RctOrnament, RctShape, RctShapeSeq, SHAPE_MIX_NOISE,
-                  SHAPE_MIX_TONE)
+from .rct import (RctOrnament, RctShape, RctShapeSeq, SHAPE_MIX_ENV,
+                  SHAPE_MIX_NOISE, SHAPE_MIX_TONE)
 
 #: ZX Spectrum AY clock / 16: tone period = _AY_TONE_HZ / frequency. Tone
 #: deviations in sample tables are PERIOD units, so their cents value depends
@@ -217,7 +217,10 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
             elif fx == 0x04:
                 fx_named["ornfx"] = data[pos]
             elif fx == 0x05 and n >= 2:
-                fx_named["vib"] = (data[pos], data[pos + 1])
+                # PT3's "vibrato" is really an ON/OFF CHANNEL GATE: the
+                # channel hard-mutes for `off` frames every `on` frames
+                # (pt3_lib toggles `enabled` with two frame counters)
+                fx_named["gate"] = (data[pos], data[pos + 1])
             elif fx == 0x08:
                 fx_named["envslide"] = 1
             pos += n
@@ -299,13 +302,24 @@ def _sample_audible_ticks(data: bytes, idx: int, ticks_per_row: int,
 
 
 def _sample_shape(data: bytes, idx: int, notes_used) -> Optional[RctShape]:
-    """PT3 sample `idx` -> an RctShape (per-frame volume / tone+noise mix /
-    tone-deviation cents), or None when the table is a flat full-volume pure
-    tone (nothing worth carrying). Frame layout per line (4 bytes, verified
-    fields only): b1 = [7:noise off][4:tone off][3-0: amplitude], b2/b3 =
-    signed 16-bit tone deviation in AY period units. Deviations convert to
-    cents against the sample's MEDIAN usage note (period units are
-    pitch-relative on the AY)."""
+    """PT3 sample `idx` -> an RctShape, by SIMULATING the VT2 engine per frame
+    (pt3_lib.c / zxtune semantics, verified frame-exact vs AY_Emul):
+
+      b0: bit7 amp-slide enable, bit6 direction (+1/-1 per frame, the slide
+          accumulator persists across lines and keeps sliding in the LOOP —
+          this is how VT2 instruments decay to silence), bits5-1 noise/env
+          deviation (5-bit two's complement), bit0 envelope mask (0 = the
+          hardware envelope drives loudness on this line);
+      b1: bit7 noise off (also selects env vs noise for the b0 deviation),
+          bit6 tone-deviation accumulate, bit5 noise-deviation accumulate,
+          bit4 tone off, bits3-0 amplitude;
+      b2/b3: signed le16 tone deviation in AY period units (cents against the
+          sample's MEDIAN usage note — period units are pitch-relative).
+
+    A sample whose loop region changes nothing (no slide / accumulate bits)
+    emits one pass with the sample's own loop; a DYNAMIC one (slides sweeping
+    through the loop) is baked frame-by-frame until it goes steady, holding
+    its last value. Returns None for a flat full-volume pure tone."""
     if not 0 <= idx < 32:
         return None
     addr = _u16(data, 0x69 + idx * 2)
@@ -315,32 +329,71 @@ def _sample_shape(data: bytes, idx: int, notes_used) -> Optional[RctShape]:
     length = min(data[addr + 1], (len(data) - addr - 2) // 4)
     if length <= 0:
         return None
+    lp = min(loop, length - 1)
     mid = (sorted(notes_used)[len(notes_used) // 2] + 24) if notes_used else 57
     ref_p = max(1.0, _AY_TONE_HZ / midi_to_freq(mid))
-    vols, mixes, cents = [], [], []
-    for k in range(min(length, 255)):
-        b1 = data[addr + 2 + k * 4 + 1]
-        vols.append(b1 & 0x0F)
-        mixes.append((0 if b1 & 0x10 else SHAPE_MIX_TONE) |
-                     (0 if b1 & 0x80 else SHAPE_MIX_NOISE))
-        t = struct.unpack_from("<h", data, addr + 2 + k * 4 + 2)[0]
-        if ref_p + t > 0:
-            c = -1200.0 * math.log2((ref_p + t) / ref_p)
-        else:
-            c = 1200.0
+
+    def line(k):
+        o = addr + 2 + k * 4
+        return (data[o], data[o + 1],
+                struct.unpack_from("<h", data, o + 2)[0])
+
+    # dynamic = the loop region keeps changing state on every pass
+    dynamic = any((line(k)[0] & 0x80) or (line(k)[1] & 0x60)
+                  for k in range(lp, length))
+    cap = 255 if dynamic else min(length, 255)
+
+    vols, mixes, cents, npers = [], [], [], []
+    pos, sliding, tone_acc, noise_acc = 0, 0, 0, 0
+    for _ in range(cap):
+        b0, b1, toff = line(pos)
+        if b0 & 0x80:                                # amplitude slide ±1/frame
+            sliding = (min(15, sliding + 1) if b0 & 0x40
+                       else max(-15, sliding - 1))
+        vols.append(max(0, min(15, (b1 & 0x0F) + sliding)))
+        m = ((0 if b1 & 0x10 else SHAPE_MIX_TONE) |
+             (0 if b1 & 0x80 else SHAPE_MIX_NOISE) |
+             (0 if b0 & 0x01 else SHAPE_MIX_ENV))
+        mixes.append(m)
+        addon = toff + tone_acc                      # effective tone deviation
+        if b1 & 0x40:
+            tone_acc = addon                         # "^" accumulate
+        c = (-1200.0 * math.log2((ref_p + addon) / ref_p)
+             if ref_p + addon > 0 else 1200.0)
         cents.append(max(-32767, min(32767, round(c))))
-    flat_vol = all(v == 15 for v in vols)
-    tone_only = all(m == SHAPE_MIX_TONE for m in mixes)
+        dev = (b0 >> 1) & 0x1F                       # 5-bit two's complement
+        dev = dev - 32 if dev & 0x10 else dev
+        if not b1 & 0x80:                            # noise mode: dev -> R6
+            nd = max(-31, min(31, dev + noise_acc))
+            if b1 & 0x20:
+                noise_acc = nd
+            npers.append(nd)
+        else:                                        # env mode: not modeled
+            npers.append(0)
+        pos += 1
+        if pos >= length:
+            pos = lp
+    if dynamic:                                      # trim the steady tail
+        frames = list(zip(vols, mixes, cents, npers))
+        k = len(frames)
+        while k >= 2 and frames[k - 1] == frames[k - 2]:
+            k -= 1
+        vols, mixes, cents, npers = (vols[:k], mixes[:k], cents[:k], npers[:k])
+        lp = -1                                      # hold the steady state
+
+    tone_only = all((m & ~SHAPE_MIX_ENV) == SHAPE_MIX_TONE for m in mixes)
     no_pitch = all(abs(c) < 5 for c in cents)
-    if flat_vol and tone_only and no_pitch:
+    no_noise = all(n == 0 for n in npers)
+    if all(v == 15 for v in vols) and tone_only and no_pitch:
         return None                                  # a plain square: no shape
-    lp = min(loop, len(vols) - 1)
     sh = RctShape(name=f"pt3-s{idx}"[:16], fps=50.0)
     sh.seqs["volume"] = RctShapeSeq(values=vols, loop=lp)
-    if not tone_only:
+    if not tone_only or any(m & SHAPE_MIX_ENV for m in mixes):
         sh.seqs["mix"] = RctShapeSeq(values=mixes, loop=lp)
     if not no_pitch:
         sh.seqs["pitch"] = RctShapeSeq(values=cents, loop=lp)
+    if not no_noise:
+        sh.seqs["noiseper"] = RctShapeSeq(values=npers, loop=lp)
     return sh
 
 
@@ -454,11 +507,13 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
         if 0 < addr < len(data) - 2 and data[addr + 1] > 0:
             o_loop = data[addr]
             steps = [b - 256 if b > 127 else b
-                     for b in data[addr + 2:addr + 2 + min(data[addr + 1], 32)]]
+                     for b in data[addr + 2:addr + 2 + min(data[addr + 1], 64)]]
             if steps and any(steps):
+                # fps=50: ornaments step once per VT2 FRAME, never per row —
+                # per-sub-tick stepping played trills 1.3-2.3x too fast
                 song.ornaments[i] = RctOrnament(
                     name=f"pt3-orn{i}", steps=steps,
-                    loop=min(o_loop, len(steps) - 1))
+                    loop=min(o_loop, len(steps) - 1), fps=50.0)
 
     def is_drum(sample: int) -> bool:
         noise_duty, tone_duty = _sample_noise(data, sample)
@@ -539,6 +594,18 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
             env = effects.get("env")
             wave = ("saw" if env in _ENV_SAW else
                     "triangle" if env in _ENV_TRI else "")
+            if wave and effects.get("envper"):
+                # the HEARD pitch is the envelope generator's frequency
+                # (clock/(256*EP); triangle repeats over 2x256 steps = an
+                # octave lower). When the stored period disagrees with the
+                # written note, the envelope wins — that's what VT2 sounds.
+                f = _AY_TONE_HZ / (16.0 * effects["envper"])
+                if wave == "triangle":
+                    f /= 2.0
+                if f > 8.0:
+                    env_midi = 69.0 + 12.0 * math.log2(f / 440.0)
+                    if abs(env_midi - midi) > 0.75:
+                        midi = max(0, min(127, round(env_midi)))
             track.add(NoteEvent(start_tick=row * ticks_per_row,
                                 duration_ticks=dur, midi_note=midi,
                                 velocity=max(10, round(volume * 100 / 15)),

@@ -12,9 +12,9 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from .rct import (FX_ARP, FX_BREAK, FX_CUT, FX_DELAY, FX_NONE, FX_ORNAMENT,
-                  FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP, FX_SPEED, FX_VIBRATO,
-                  FX_VOLSLIDE, RctCell)
+from .rct import (FX_ARP, FX_BREAK, FX_CUT, FX_DELAY, FX_GATE, FX_NONE,
+                  FX_ORNAMENT, FX_PORTA, FX_SLIDE_DOWN, FX_SLIDE_UP, FX_SPEED,
+                  FX_VIBRATO, FX_VOLSLIDE, RctCell)
 
 #: selectable modes (order = the UI cycle)
 MODES = ("free", "mcs", "tandy", "4voice", "1voice", "sb")
@@ -31,7 +31,8 @@ MODE_LABELS = {
 # per mode: which effects survive, whether per-note volume matters, whether
 # per-note waveform matters, and whether the tempo is snapped to the MCS grid.
 _ALL_FX = {FX_ARP, FX_SLIDE_UP, FX_SLIDE_DOWN, FX_PORTA, FX_VIBRATO,
-           FX_VOLSLIDE, FX_CUT, FX_DELAY, FX_ORNAMENT, FX_SPEED, FX_BREAK}
+           FX_VOLSLIDE, FX_CUT, FX_DELAY, FX_ORNAMENT, FX_SPEED, FX_BREAK,
+           FX_GATE}
 _STRUCT_FX = {FX_SPEED, FX_BREAK}                    # always fine (song structure)
 
 _PROFILE = {

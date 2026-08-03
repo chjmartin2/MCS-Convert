@@ -70,10 +70,13 @@ SHAPE_MIX_TONE, SHAPE_MIX_NOISE, SHAPE_MIX_ENV = 1, 2, 4
 #: ModMaster). Not implemented yet — writers must reject it.
 SHAPE_MACRO, SHAPE_PCM = 0, 1
 
-#: effect numbers (cell fx byte) and their tracker display letters
+#: effect numbers (cell fx byte) and their tracker display letters.
+#: Gxy GATE: while the note sounds, x sub-ticks ON then y sub-ticks OFF,
+#: repeating — the PT3 "vibrato" effect is really this on/off channel gate.
 FX_NONE, FX_ARP, FX_SLIDE_UP, FX_SLIDE_DOWN, FX_PORTA, FX_VIBRATO, \
-    FX_VOLSLIDE, FX_CUT, FX_DELAY, FX_ORNAMENT, FX_SPEED, FX_BREAK = range(12)
-FX_LETTERS = "-A1234VCDOFB"      # index by fx number; '-' = none
+    FX_VOLSLIDE, FX_CUT, FX_DELAY, FX_ORNAMENT, FX_SPEED, FX_BREAK, \
+    FX_GATE = range(13)
+FX_LETTERS = "-A1234VCDOFBG"     # index by fx number; '-' = none
 
 NOTE_OFF = 97                    # cell note value for === (key off)
 NOTE_MAX = 96                    # 1..96 = C-0..B-7 (midi = note + 11)
@@ -177,10 +180,16 @@ class RctShape:
 
 @dataclass
 class RctOrnament:
-    """A stored arpeggio table: per-sub-tick semitone offsets (PT3-style)."""
+    """A stored arpeggio table: semitone offset steps (PT3-style).
+
+    `fps` is the step clock: 0 = one step per SUB-TICK (the legacy tracker
+    behavior, tempo-coupled); >0 = steps advance on a FIXED frame clock
+    decoupled from tempo (PT3 ornaments are authored at 50 Hz — stepping them
+    per sub-tick played trills 1.3-2.3x too fast)."""
     name: str = ""
     steps: List[int] = field(default_factory=lambda: [0])   # signed semitones
     loop: int = 0                # restart index after the end; -1 = hold last
+    fps: float = 0.0             # 0 = per-sub-tick; else frames per second
 
 
 @dataclass
@@ -312,10 +321,12 @@ def write_rct(song: RctSong) -> bytes:
 
     for idx in sorted(song.ornaments):
         orn = song.ornaments[idx]
-        if not 1 <= len(orn.steps) <= 32:
-            raise ValueError(f"ornament {idx}: 1-32 steps, not {len(orn.steps)}")
+        if not 1 <= len(orn.steps) <= 64:
+            raise ValueError(f"ornament {idx}: 1-64 steps, not {len(orn.steps)}")
         loop = 0xFF if orn.loop < 0 else orn.loop
+        fps = round(max(0.0, min(255.99, orn.fps)) * 256)   # 8.8, 0 = sub-tick
         out += _chunk(b"ORNM", bytes([idx, len(orn.steps), loop, 0]) +
+                      struct.pack("<H", fps) +
                       bytes((s & 0xFF) for s in orn.steps))
 
     for idx in sorted(song.shapes):
@@ -519,9 +530,14 @@ def read_rct(data: bytes) -> RctSong:
                 shape=payload[20] if len(payload) > 20 else 0)
         elif kind == b"ORNM":
             length, loop = payload[1], payload[2]
-            steps = [s - 256 if s > 127 else s for s in payload[4:4 + length]]
+            if len(payload) >= 6 + length:           # current layout: u16 fps
+                fps = struct.unpack_from("<H", payload, 4)[0] / 256.0
+                raw = payload[6:6 + length]
+            else:                                    # pre-fps files
+                fps, raw = 0.0, payload[4:4 + length]
+            steps = [s - 256 if s > 127 else s for s in raw]
             song.ornaments[payload[0]] = RctOrnament(
-                steps=steps, loop=-1 if loop == 0xFF else loop)
+                steps=steps, loop=-1 if loop == 0xFF else loop, fps=fps)
         elif kind == b"SHAP":
             sidx, shape = _parse_shape(payload)
             song.shapes[sidx] = shape
