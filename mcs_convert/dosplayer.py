@@ -2125,6 +2125,25 @@ def _emit_scope_vars(a: "_Asm", vis: str, wave: str = "square") -> None:
         a.label("fy1"); a.db(0x00, 0x00)
 
 
+def _emit_mouse_quit(a: "_Asm", dest: str, tag: str) -> None:
+    """If an int-33h mouse driver is installed and a button has been PRESSED
+    since the last poll, jump to `dest` (playback stop). Vector-guarded, so a
+    machine with no mouse driver never calls int 33h (a null vector would
+    crash). `tag` namespaces the local skip label per call site."""
+    skip = f"mq_{tag}"
+    a.db(0x06)                                        # push es
+    a.db(0x31, 0xC0).db(0x8E, 0xC0)                  # xor ax,ax; es=0
+    a.db(0x26, 0xA1, 0xCC, 0x00)                     # ax = es:[int33 offset]
+    a.db(0x26, 0x0B, 0x06, 0xCE, 0x00)               # or ax, es:[int33 segment]
+    a.db(0x07)                                        # pop es
+    a.db(0x74).rel8(skip)                            # null vector -> no driver
+    a.db(0xB8, 0x05, 0x00).db(0x31, 0xDB).db(0xCD, 0x33)   # left presses -> bx
+    a.db(0x09, 0xDB)                                 # or bx,bx
+    a.db(0x74).rel8(skip)                            # none -> keep playing
+    a.db(0xE9).rel16(dest)                           # a click -> stop
+    a.label(skip)
+
+
 def _emit_draw_wait(a: "_Asm", draw_skip: int) -> None:
     """Foreground scope loop (label 'wait'): render the frame off-screen, wait
     `draw_skip` vertical retraces (the throttle -- 1 = every frame/60 fps, higher
@@ -2142,8 +2161,10 @@ def _emit_draw_wait(a: "_Asm", draw_skip: int) -> None:
         a.db(0xE2).rel8("dpace")                     # loop dpace (wait draw_skip retraces)
     a.label("dw_blit")
     a.db(0xE8).rel16("blit")                         # copy back buffer -> screen
+    _emit_mouse_quit(a, "dw_stop", "dw")             # a mouse click stops too
     a.db(0xB4, 0x01).db(0xCD, 0x16).db(0x74).rel8("wait")   # int16 ah=1; jz wait
     a.db(0x30, 0xE4).db(0xCD, 0x16)                  # consume the key
+    a.label("dw_stop")                               # (fall through to teardown)
 
 
 def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
@@ -2212,9 +2233,11 @@ def _assemble(divider: int, subdiv: int, total_ticks: int, silence: bytes,
         a.db(0xF4)                                   # hlt: sleep until the next IRQ
         #  (don't spin int 0x16 -- a tight poll on a very fast CPU / DOSBox
         #   cycles=max starves the timer and makes playback skip)
+        _emit_mouse_quit(a, "aw_stop", "aw")         # a mouse click stops
         a.db(0xB4, 0x01).db(0xCD, 0x16)              # mov ah,1 ; int 0x16
         a.db(0x74).rel8("wait")                      # jz wait  (ZF=1: no key)
         a.db(0x30, 0xE4).db(0xCD, 0x16)              # xor ah,ah ; int 0x16 (consume)
+        a.label("aw_stop")
     # ---- finish: silence, restore timer + vector, (text mode,) exit ---------
     a.db(0xFA)                                       # cli
     a.db(0x0E, 0x07)                                 # es=cs (silence is in-body)
@@ -2949,8 +2972,10 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xF4)                                   # hlt
         a.db(0xFF, 0x0E).abs16("kbctr").db(0x75).rel8("wait")   # dec[kbctr]; jnz wait
         a.db(0xC7, 0x06).abs16("kbctr").bytes(_w(kb_n))         # reload (~20/sec)
+        _emit_mouse_quit(a, "sw_stop", "sw")         # a mouse click stops
         a.db(0xB4, 0x01).db(0xCD, 0x16).db(0x74).rel8("wait")   # int16 ah=1; jz wait
         a.db(0x30, 0xE4).db(0xCD, 0x16)              # consume the key
+        a.label("sw_stop")
     # ---- teardown: silence, restore timer + vector, exit -----------------------
     a.db(0xFA)                                        # cli
     if sb:                                            # SoundBlaster speaker off (cmd 0xD3)

@@ -385,7 +385,11 @@ def test_no_scope_wait_loop_uses_hlt():
     # Tandy fires the ISR at the (low) sub-tick rate, so a plain 'hlt; int 0x16'
     # is cheap enough.
     tandy = D.build_com(song, "tandy", 0x80)
-    assert b"\xF4\xB4\x01\xCD\x16" in tandy            # hlt; mov ah,1; int 0x16
+    # hlt, then (a mouse-quit poll, then) the keyboard poll -- the loop sleeps
+    # on hlt rather than spinning; the two polls need not be contiguous
+    assert b"\xF4" in tandy                            # hlt
+    assert b"\xB4\x01\xCD\x16" in tandy                # mov ah,1; int 0x16
+    assert b"\xCD\x33" in tandy                        # int 33h (mouse-stop)
     # 4-voice wakes thousands of times/sec (Fs), so it hlts but THROTTLES the
     # keyboard poll behind a counter ('hlt; dec [kbctr]; jnz wait').
     v4 = D.build_com(song, "4voice", 0x80)
