@@ -109,9 +109,9 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
           ("tandy", "vu", False, False, False),      # 5 TANVU
           ("1voice", "combo", False, False, False),  # 6 PC1 (MLT-TEXT+VU+VGA+none)
           ("1voice", "vu", False, False, False),     # 7 PC1VU
-          ("4voice", "text5", False, True, False),   # 8 SBDAC (default display)
-          ("4voice", "text5", False, True, True),    # 9 SBFM
-          ("4voice", "vga", False, True, False))     # 10 SBDACV (real VGA scope)
+          ("4voice", "combo", False, True, False),   # 8 SBDAC (MLT/VU/real-VGA/none)
+          ("4voice", "combo", False, True, True),    # 9 SBFM (MLT/VU/none)
+          ("4voice", "vga", False, True, False))     # 10 SBDACV (real VGA scope, direct)
 
 _BANK_OWNER = 8                  # SBDAC embeds the 4 KB wavetable bank...
 _SHARED_BANK = (9, 10)           # ...SBFM + SBDACV reference it (label only)
@@ -145,9 +145,16 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
         if mode == "4voice":
             bank = (D._sb_wave_bank("square")
                     if sb and bank_at is None else b"")
-            # "combo" = the live-dispatch body (V cycles the displays mid-song)
-            vislist = (["text5", "vu", "vga", "none"]
-                       if vis == "combo" else None)
+            # "combo" = the live-dispatch body (V cycles the displays mid-song).
+            # FM has no real oscilloscope (the OPL makes the sound, the CPU sees
+            # no samples), so its combo drops the VGA slot; the SB DAC's VGA slot
+            # becomes the real-output scope automatically (dac_combo).
+            if vis != "combo":
+                vislist = None
+            elif sb and fm:
+                vislist = ["text5", "vu", "none"]
+            else:
+                vislist = ["text5", "vu", "vga", "none"]
             return D._assemble_spk4(100, 160, 1, b"",
                                     "text5" if vis == "combo" else vis,
                                     D._draw_skip_for("text5", None), sb=sb,
@@ -550,18 +557,18 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     _emit_patch_isr(a, labels[VGA], orgs[VGA])
     a.label("go_vu4")
     _emit_patch_isr(a, labels[VU4], orgs[VU4])
-    a.label("go_sbdac")                              # SB DAC eats the 4voice
-    a.db(0xA0).abs16("v_viz")                        # stream; text5 by default,
-    a.db(0x3C, 0x08)                                 # the real VGA scope only
-    a.db(0x75).rel8("gsd_t5")                        # on /V8 (+ VGA hardware)
-    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)
-    a.db(0x72).rel8("gsd_t5")
+    a.label("go_sbdac")                              # SB DAC combo (V cycles
+    a.db(0xA0).abs16("v_viz").db(0x3C, 0x08)         # MLT-TEXT/VU/real-VGA/none)
+    a.db(0x75).rel8("gsd_combo")                     # explicit /V8 + VGA hw ->
+    a.db(0x80, 0x3E).abs16("vid_t").db(0x04)         # the standalone real-scope
+    a.db(0x72).rel8("gsd_combo")                     # body (keeps it reachable)
     _emit_patch_sbdac(a, labels[SBDACV], orgs[SBDACV])
-    a.label("gsd_t5")
-    _emit_patch_nodraw(a, labels[SBDAC])
+    a.label("gsd_combo")
+    _emit_gate_vga(a, labels[SBDAC])                  # DAC's own VGA slot (real)
+    _emit_patch_curviz(a, labels[SBDAC], ["text5", "vu", "vga", "none"])
     _emit_patch_sbdac(a, labels[SBDAC], orgs[SBDAC])
-    a.label("go_sbfm")
-    _emit_patch_nodraw(a, labels[SBFM])
+    a.label("go_sbfm")                               # FM combo (MLT-TEXT/VU/none)
+    _emit_patch_curviz(a, labels[SBFM], ["text5", "vu", "none"])
     _emit_patch_isr(a, labels[SBFM], orgs[SBFM])
 
     # ---- after a song: back to the browser, or exit in CLI mode --------------

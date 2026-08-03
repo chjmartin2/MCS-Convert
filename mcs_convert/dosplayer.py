@@ -2189,11 +2189,12 @@ _COMBO_DF = {"text5": "drawframe", "vu": "df_vu", "vga": "df_vga",
              "none": "noop_df"}
 
 
-def _emit_combo_code(a: "_Asm", vislist: list) -> None:
+def _emit_combo_code(a: "_Asm", vislist: list, real_vga: bool = False) -> None:
     """Emit every dispatched display's renderer ONCE (shared helpers not
     duplicated), each drawframe under a unique entry label, plus the per-display
     `enter` routines and the `viztab` pointer table. Text displays share mode 3
-    + tcell/textrow/blit; VGA is a distinct mode (13h) with its own blit."""
+    + tcell/textrow/blit; VGA is a distinct mode (13h) with its own blit.
+    `real_vga` (SB DAC combo) makes the VGA slot the REAL output oscilloscope."""
     # text5 lays down the shared text primitives (tcell, textrow, blit) + its
     # own drawframe ("drawframe") + its helpers/tables
     _emit_scope_code(a, "text5")
@@ -2205,7 +2206,7 @@ def _emit_combo_code(a: "_Asm", vislist: list) -> None:
         _emit_ploty13(a)                             # linear pixel writer ('ploty')
         _emit_vline(a)
         _emit_hline(a)
-        _emit_drawframe(a, _CH13, _VGA_WHITE, 32000, False, name="df_vga")
+        _emit_drawframe(a, _CH13, _VGA_WHITE, 32000, real_vga, name="df_vga")
         _emit_blit13(a, name="bl_vga")
         a.label("rowaddr")
         a.bytes(struct.pack(f"<{len(_ROWADDR13)}H", *_ROWADDR13))
@@ -2238,10 +2239,11 @@ def _emit_combo_code(a: "_Asm", vislist: list) -> None:
         a.abs16("ent_" + vis)
 
 
-def _emit_combo_vars(a: "_Asm", vislist: list, wave: str) -> None:
+def _emit_combo_vars(a: "_Asm", vislist: list, wave: str,
+                     real_vga: bool = False) -> None:
     """Emit the union of the dispatched displays' state, deduplicated by name
     (only one display runs at a time, so the per-mode state can share memory),
-    plus the dispatch pointers."""
+    plus the dispatch pointers. `real_vga` adds the real-output ring."""
     _emit_scope_vars(a, "text5", wave)               # text5's set (incl vu/vupeak)
     if "vu" in vislist:                              # vu-only extras text5 lacks
         a.label("vurow"); a.db(0x00, 0x00)
@@ -2256,6 +2258,9 @@ def _emit_combo_vars(a: "_Asm", vislist: list, wave: str) -> None:
         a.label("vtop"); a.db(0x00, 0x00)
         a.label("vbot"); a.db(0x00, 0x00)
         a.label("hend"); a.db(0x00, 0x00)
+    if real_vga:                                     # SB DAC: the real-output ring
+        a.label("wavehead"); a.db(0x00)
+        a.label("wavebuf"); a.bytes(bytes(256))
     a.label("cur_viz"); a.db(0x00)                   # initial display (loader-patched)
     a.label("viz_df"); a.abs16("drawframe")          # current drawframe pointer
     a.label("viz_bl"); a.abs16("blit")               # current blit pointer
@@ -3048,6 +3053,9 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     # the "real" oscilloscope shows the ACTUAL mixed output; only possible where
     # the CPU synthesizes the samples (the SB DAC) and on the pixel display
     real_scope = sb and not fm and vis == "vga"
+    # a SB-DAC combo makes its VGA slot the REAL scope; the ISR must then always
+    # log the output ring so the scope has data whatever display is showing
+    dac_combo = multi and sb and not fm
     if static:                                       # draw the whole-song poster once
         _emit_static_setup(a)
     elif vis:                                         # live scope: set mode + back buffer
@@ -3152,7 +3160,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     # complete body). Everything else: one sample per PIT tick, below.
     a.label("isr")
     if dac:
-        _emit_sb_block_isr(a, sb_port, total_subs, real_scope)
+        _emit_sb_block_isr(a, sb_port, total_subs, real_scope or dac_combo)
     else:
         a.db(0x50, 0x53, 0x51, 0x52, 0x56)           # push ax,bx,cx,dx,si
     if dac or (sb and fm):
@@ -3286,7 +3294,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         a.db(0xB0, 0x20).db(0xE6, 0x20)                  # EOI
         a.db(0x5E, 0x5A, 0x59, 0x5B, 0x58).db(0xCF)      # pop si,dx,cx,bx,ax; iret
     if multi:                                        # all dispatched renderers
-        _emit_combo_code(a, vislist)
+        _emit_combo_code(a, vislist, real_vga=dac_combo)
     elif not static:                                 # the static poster needs no renderer
         _emit_scope_code(a, vis, real_scope)          # scope renderers (shared)
     # ---- variables + data ------------------------------------------------------
@@ -3335,7 +3343,7 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
     if static:
         a.label("poster"); a.bytes(poster)               # the baked 320x200x4 song picture
     elif multi:                                      # dispatch: union of viz state
-        _emit_combo_vars(a, vislist, wave)
+        _emit_combo_vars(a, vislist, wave, real_vga=dac_combo)
     else:
         _emit_scope_vars(a, vis, wave)                # shared + per-vis draw state
     if stream_at is None:
