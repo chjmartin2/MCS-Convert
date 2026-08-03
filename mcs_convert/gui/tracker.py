@@ -810,6 +810,7 @@ class TrackerApp:
             from ..retrack import retrack
             from ..mcs.encode import encode_song
             from ..mcs import reader as R
+            from ..tracker import _measure_ticks
             try:
                 data = encode_song(retrack(rct_to_universal(self.song), "mcs"),
                                    tempo_byte0=self.song.tempo_byte0, cap=True)
