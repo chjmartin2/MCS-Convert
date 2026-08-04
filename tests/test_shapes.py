@@ -277,6 +277,22 @@ def test_ornament_base_not_double_applied():
         "ornament base offset is baked into the note again"
 
 
+def test_env_pitch_override_only_when_tone_masked():
+    # i_was_made_for_lovin: the chorus holds envelope period 88 while the
+    # WRITTEN tone line moves. Overriding every env-bass note with the env
+    # pitch collapsed that bassline onto one drone note (midi 39 x1755).
+    # The override may fire only when the sample MASKS its tone.
+    p = os.path.join(SAMPLES, "i_was_made_for_lovin.pt3")
+    if not os.path.exists(p):
+        import pytest
+        pytest.skip("no i_was_made_for_lovin sample")
+    from mcs_convert.pt3 import parse_pt3
+    song, _ = parse_pt3(open(p, "rb").read())
+    ep88 = {n.midi_note for t in song.tracks for n in t.notes
+            if n.waveform and n.effects.get("envper") == 88}
+    assert len(ep88) > 10, f"chorus bassline flattened to {sorted(ep88)}"
+
+
 def test_pt3_capture_on_real_modules():
     files = glob.glob(os.path.join(SAMPLES, "*.pt3"))
     if not files:

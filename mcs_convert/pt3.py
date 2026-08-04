@@ -592,19 +592,24 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
             env = effects.get("env")
             wave = ("saw" if env in _ENV_SAW else
                     "triangle" if env in _ENV_TRI else "")
+            env_tone_duty = 1.0
             if wave:
                 # the ornament shifts the TONE period, never the envelope: on
                 # an env-bass note whose sample masks its tone, the trill is
                 # inaudible in VT2 — a single-voice saw render would trill it
                 # at full volume instead
-                _, tone_duty = _sample_noise(data, sample)
-                if tone_duty <= 0.5:
+                _, env_tone_duty = _sample_noise(data, sample)
+                if env_tone_duty <= 0.5:
                     effects.pop("orn", None)
-            if wave and effects.get("envper"):
-                # the HEARD pitch is the envelope generator's frequency
-                # (clock/(256*EP); triangle repeats over 2x256 steps = an
-                # octave lower). When the stored period disagrees with the
-                # written note, the envelope wins — that's what VT2 sounds.
+            if wave and effects.get("envper") and env_tone_duty <= 0.5:
+                # tone MASKED: the envelope generator IS the sound, so its
+                # frequency (clock/(256*EP); triangle repeats over 2x256
+                # steps = an octave lower) is the heard pitch. When the tone
+                # is AUDIBLE the written note stays: the tone carries the
+                # melody and the envelope is the growl under it — overriding
+                # collapsed a moving chorus bassline onto the envelope's one
+                # drone pitch (i_was_made_for_lovin: EP 88 held while the
+                # written line moved; 1755 notes snapped to midi 39).
                 f = _AY_TONE_HZ / (16.0 * effects["envper"])
                 if wave == "triangle":
                     f /= 2.0
