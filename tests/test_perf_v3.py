@@ -201,6 +201,58 @@ def test_arp_onset_interrupt_plays_the_attack_first():
         f"onset slot played divider {at_onset}, wanted E-4 {div_e}"
 
 
+def test_arp_view_is_the_melody_skeleton():
+    # ornaments and shape pitch sequences apply in the fidelity view but NOT
+    # in the arp view; percussive-shape notes vanish from the arp view
+    s = R.RctSong(tempo_byte0=0x80, speed=4)
+    pat = R.RctPattern(rows=8)
+    pat.cell(0, 0).note = R.midi_to_note(60)         # ornamented melody note
+    pat.cell(0, 0).inst = 1
+    pat.cell(0, 0).fx, pat.cell(0, 0).param = R.FX_ORNAMENT, 1
+    pat.cell(0, 1).note = R.midi_to_note(72)         # a drum-sample note
+    pat.cell(0, 1).inst = 2
+    pat.cell(0, 2).note = R.midi_to_note(48)         # pitch-sweeping shape
+    pat.cell(0, 2).inst = 3
+    s.patterns = {0: pat}
+    s.order = [0]
+    s.ornaments = {1: R.RctOrnament(steps=[0, 12], loop=0, fps=50.0)}
+    drum = R.RctShape(fps=50.0)
+    drum.seqs["mix"] = R.RctShapeSeq(
+        values=[R.SHAPE_MIX_TONE | R.SHAPE_MIX_NOISE] * 3, loop=2)
+    drum.seqs["volume"] = R.RctShapeSeq(values=[15, 10, 5], loop=-1)
+    sweep = R.RctShape(fps=50.0)
+    sweep.seqs["pitch"] = R.RctShapeSeq(values=[0, -1200, -2400], loop=-1)
+    s.shapes = {1: drum, 2: sweep}
+    s.instruments = {1: R.RctInstrument(),
+                     2: R.RctInstrument(shape=1),
+                     3: R.RctInstrument(shape=2)}
+    fid = flatten(s)
+    skel = flatten(s, arp_view=True)
+    # fidelity view: ornament cycles, drum sounds, sweep dives
+    assert {round(p) for p in fid.channels[0].pitch[:8] if p is not None} == {60, 72}
+    assert any(p is not None for p in fid.channels[1].pitch[:8])
+    assert min(p for p in fid.channels[2].pitch[:12] if p is not None) < 40
+    # arp view: flat melody note, NO drum, NO sweep
+    assert {round(p) for p in skel.channels[0].pitch[:8] if p is not None} == {60}
+    assert all(p is None for p in skel.channels[1].pitch)
+    assert {round(p) for p in skel.channels[2].pitch[:12] if p is not None} == {48}
+
+
+def test_perf_1voice_stream_uses_the_skeleton():
+    # an ornamented note must arp as ONE pitch in the 1-voice PERF stream
+    s = R.RctSong(tempo_byte0=0x80, speed=4)
+    pat = R.RctPattern(rows=8)
+    pat.cell(0, 0).note = R.midi_to_note(60)
+    pat.cell(0, 0).inst = 1
+    pat.cell(0, 0).fx, pat.cell(0, 0).param = R.FX_ORNAMENT, 1
+    s.patterns = {0: pat}
+    s.order = [0]
+    s.ornaments = {1: R.RctOrnament(steps=[12, 7, 3, 0], loop=0, fps=50.0)}
+    s.instruments = {1: R.RctInstrument()}
+    p = R.parse_perf(perf_chunks(s)[R.PERF_1VOICE])
+    assert len(set(_dividers(p["stream"]))) == 1, "ornament leaked into the arp"
+
+
 def test_rcplay_carries_all_eight_banks():
     from mcs_convert import rcplay_dos as RP
     com = RP.build_rcplay()

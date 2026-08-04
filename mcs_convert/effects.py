@@ -145,8 +145,23 @@ def _seq_at(seq, pos: int):
     return seq.values[seq.loop + (pos - seq.loop) % span]
 
 
-def flatten(song: RctSong) -> FlatSong:
-    """Expand order list + patterns + effects into per-sub-tick arrays."""
+def _shape_percussive(sh) -> bool:
+    """A shape whose mix keeps noise ON for most of its frames is a drum."""
+    q = sh.seqs.get("mix")
+    if not q or not q.values:
+        return False
+    return sum(1 for m in q.values if m & SHAPE_MIX_NOISE) * 2 > len(q.values)
+
+
+def flatten(song: RctSong, arp_view: bool = False) -> FlatSong:
+    """Expand order list + patterns + effects into per-sub-tick arrays.
+
+    `arp_view` produces the MELODY SKELETON the 1-voice arpeggiator consumes:
+    ornaments and shape pitch/arp sequences are NOT applied (a 50 Hz ornament
+    sampled by the 62 Hz carousel is double-arpeggiation hash), and notes
+    whose shape is percussive (noise on for most of its frames — PT3 drums
+    with tonal bodies) are silenced outright. Volume envelopes and mix flags
+    still apply — the carousel's salience gate reads them."""
     chans = [FlatChannel(kind=song.channel_kind(c)) for c in range(4)]
     st = [_ChanState() for _ in range(4)]
     speed = max(1, song.speed)
@@ -224,6 +239,10 @@ def flatten(song: RctSong) -> FlatSong:
                         s.shape = (song.shapes.get(ins.shape)
                                    if ins.shape else None)
                         s.shp_pos = 0.0
+                        if arp_view and s.shape is not None and \
+                                _shape_percussive(s.shape):
+                            s.sounding = False       # drums: not arp material
+                            s.midi = None
                         onset = True
                     if fx == FX_CUT and sub == pm:
                         s.sounding = False
@@ -263,7 +282,7 @@ def flatten(song: RctSong) -> FlatSong:
                     if fx == FX_ARP:
                         offs = (0, (pm >> 4) & 0xF, pm & 0xF)
                         pitch += offs[(sub) % 3]
-                    if s.orn in song.ornaments:
+                    if s.orn in song.ornaments and not arp_view:
                         orn = song.ornaments[s.orn]
                         steps = orn.steps
                         # fps ornaments (PT3: 50 Hz) step on their OWN clock,
@@ -310,12 +329,13 @@ def flatten(song: RctSong) -> FlatSong:
                                 #                      sample level (env-bass)
                             else:
                                 vol_out = round(s.vol * _seq_at(q, fi) / 15)
-                        q = sh.seqs.get("pitch")
-                        if q and q.values:
-                            pitch += _seq_at(q, fi) * _CENT
-                        q = sh.seqs.get("arp")
-                        if q and q.values:
-                            pitch += _seq_at(q, fi)
+                        if not arp_view:             # skeleton: no pitch wobble
+                            q = sh.seqs.get("pitch")
+                            if q and q.values:
+                                pitch += _seq_at(q, fi) * _CENT
+                            q = sh.seqs.get("arp")
+                            if q and q.values:
+                                pitch += _seq_at(q, fi)
                         q = sh.seqs.get("noiseper")
                         if q and q.values:
                             nper_out = _seq_at(q, fi)

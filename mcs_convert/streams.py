@@ -486,7 +486,9 @@ def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, byte
             bytes([p, v]) for p, v in rec)            # a quiet state (like build_com)
 
     s4, t4 = spk4_stream(flat)                        # (has its own all-off tail)
-    s1, t1, ts1 = mono_stream(flat, arp=True)         # arp on its own ~62 Hz clock
+    # the 1-voice arp consumes the MELODY SKELETON (no ornaments, no shape
+    # pitch wobble, no drum notes) — everything else keeps the fidelity view
+    s1, t1, ts1 = mono_stream(flatten(song, arp_view=True), arp=True)
     st, tt = tandy_stream(flat)
     sf, tf = sbfm_stream(flat)                        # (all-off tail too)
     return {
@@ -584,8 +586,9 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
         if mode == "tandy":
             stream, total = tandy_stream(flat)
             tick_s = subtick_s
-        else:                                         # arp on its own ~62 Hz clock
-            stream, total, tick_s = mono_stream(flat, arp=True)
+        else:                                         # arp on its own ~62 Hz clock,
+            stream, total, tick_s = mono_stream(     # fed the melody skeleton
+                flatten(song, arp_view=True), arp=True)
         sil = D._tandy_silence() if mode == "tandy" else D._spk_note_off()
         sil_bytes = bytes([len(sil)]) + b"".join(bytes([p, v]) for p, v in sil)
         com = D._assemble(_subtick_divider(tick_s), 1, total + 1, sil_bytes,
