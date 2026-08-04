@@ -150,7 +150,8 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
         if 0x01 <= b <= 0x0F:
             pending_fx.append(b)
             continue
-        if b == 0x10:
+        if b == 0x10:                                # env OFF + set sample
+            ch.envelope = None
             ch.sample = data[pos] // 2
             pos += 1
             continue
@@ -185,7 +186,8 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
         if 0xD1 <= b <= 0xEF:                        # set sample
             ch.sample = b - 0xD0
             continue
-        if 0xF0 <= b <= 0xFF:                        # init ornament + sample
+        if 0xF0 <= b <= 0xFF:                        # env OFF + ornament + sample
+            ch.envelope = None
             ch.ornament = b & 0x0F
             ch.sample = data[pos] // 2
             pos += 1
@@ -399,9 +401,11 @@ def _sample_shape(data: bytes, idx: int, notes_used) -> Optional[RctShape]:
 
 #: hardware-envelope shapes that REPEAT (the env-bass recipe: the generator
 #: runs at audio rate and the ear hears its waveform). 8/12 ramp = saw,
-#: 10/14 alternate = triangle. One-shot shapes (0-7, 9, 11, 13, 15) are
-#: volume decays/holds, not timbres.
+#: 10/14 alternate = triangle. One-shot shapes (0-7, 9, 15) decay/rise to 0
+#: and STAY silent — one envelope cycle (256*EP/clock seconds) and the note
+#: is over, however long the pattern holds it; 11/13 end HELD at full.
 _ENV_SAW, _ENV_TRI = (8, 12), (10, 14)
+_ENV_HOLD = (11, 13)
 
 
 def parse_pt3(data: bytes, percussion: str = "pitched",
@@ -594,6 +598,14 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
             env = effects.get("env")
             wave = ("saw" if env in _ENV_SAW else
                     "triangle" if env in _ENV_TRI else "")
+            if wave:
+                # the ornament shifts the TONE period, never the envelope: on
+                # an env-bass note whose sample masks its tone, the trill is
+                # inaudible in VT2 — a single-voice saw render would trill it
+                # at full volume instead
+                _, tone_duty = _sample_noise(data, sample)
+                if tone_duty <= 0.5:
+                    effects.pop("orn", None)
             if wave and effects.get("envper"):
                 # the HEARD pitch is the envelope generator's frequency
                 # (clock/(256*EP); triangle repeats over 2x256 steps = an
@@ -606,6 +618,17 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
                     env_midi = 69.0 + 12.0 * math.log2(f / 440.0)
                     if abs(env_midi - midi) > 0.75:
                         midi = max(0, min(127, round(env_midi)))
+            if env is not None and not wave:
+                # ONE-SHOT envelope: the envelope drives loudness at channel
+                # volume (VT2 IGNORES the sample level on env lines), so drop
+                # the shape link; decaying shapes end the note after one
+                # envelope cycle -- the percussive staccato VT2 plays
+                effects.pop("shape", None)
+                ep = effects.get("envper", 0)
+                if env not in _ENV_HOLD and ep:
+                    decay_s = 16.0 * ep / _AY_TONE_HZ      # 256*EP/clock
+                    dur = min(dur, max(1, math.ceil(
+                        decay_s / song.tempo_tick_seconds)))
             track.add(NoteEvent(start_tick=row * ticks_per_row,
                                 duration_ticks=dur, midi_note=midi,
                                 velocity=max(10, round(volume * 100 / 15)),

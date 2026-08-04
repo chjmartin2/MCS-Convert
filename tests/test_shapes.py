@@ -179,6 +179,21 @@ def test_ornament_fps_roundtrips_and_legacy_reads():
     assert s3.ornaments[2].steps == [0, 4, 7] and s3.ornaments[2].fps == 0.0
 
 
+def test_velocity_roundtrips_exactly():
+    # velocity is the 0-100 scale everywhere (100 = full): a PT3 channel
+    # volume must survive Song -> RctSong exactly, not land ~21% low (/127)
+    for chan_vol in range(1, 16):
+        song = Song(title="v")
+        tr = Track(name="A", waveform="square")
+        tr.add(NoteEvent(start_tick=0, duration_ticks=4, midi_note=60,
+                         velocity=round(chan_vol * 100 / 15)))
+        song.add_track(tr)
+        rct = song_to_rct(song)
+        c = rct.patterns[0].cell(0, 0)
+        got = (c.vol - 1) if c.vol else 15
+        assert got == chan_vol, f"channel vol {chan_vol} became {got}"
+
+
 def test_pt3_capture_on_real_modules():
     files = glob.glob(os.path.join(SAMPLES, "*.pt3"))
     if not files:

@@ -142,7 +142,11 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
             c.inst = _pick_inst(eff_wave if eff_wave in WAVEFORM_IDS
                                 else "square", sh if sh in rct.shapes else 0)
             if src is not None and src.velocity < 100:
-                c.vol = max(1, min(16, round(src.velocity * 15 / 127) + 1))
+                # velocity is on the 0-100 scale (100 = full) everywhere in
+                # this codebase — decoding /127 here crushed every channel
+                # volume below 15 by ~21%, which made full-volume lines
+                # (trills at the default 15) stand out far too loud
+                c.vol = max(1, min(16, round(src.velocity * 15 / 100) + 1))
             # one effect column: keep the most audible of the note's captured
             # effects (ornament chords > vibrato > slides > portamento)
             if c.fx == FX_NONE:
@@ -222,7 +226,7 @@ def rct_to_universal(rct: RctSong) -> Song:
             p = ch.pitch[s]
             midi = round(p) if p is not None else None
             onset = any(ch.onset[s:s + 4])
-            vel = round(ch.vol[s] * 127 / 15) if p is not None else 0
+            vel = round(ch.vol[s] * 100 / 15) if p is not None else 0
             wave = ch.wave[s]
             if cur is not None and (midi is None or midi != cur[1] or onset):
                 tr.add(NoteEvent(start_tick=cur[0], duration_ticks=t - cur[0],
