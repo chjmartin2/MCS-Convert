@@ -51,15 +51,31 @@ _CENT = 0.01                     # one cent in fractional-midi units
 #: this; it's the render/preview's perceptual balance.)
 _WAVE_GAIN = {"pulse12": 1.0, "pulse25": 1.0, "pulse50": 0.92, "pulse75": 1.0,
               "square": 0.92, "triangle": 0.6, "nestri": 0.6, "sine": 0.72,
-              "saw": 0.7}
+              "saw": 0.7, "noise": 0.92}
 
-#: the chip's REAL volume curve: sound-chip DACs are LOGARITHMIC (~3 dB per
-#: level on the AY-3-8910; measured amplitudes from AY_Emul/MAME). The old
-#: (v/15)^0.7 "perceptual lift" played level 8 at 0.64 amplitude where the
-#: hardware plays 0.17 -- 3.8x too loud -- which flattened every volume
-#: envelope and made full-volume lines barely louder than quiet ones.
+#: the chip's REAL volume curve — PER SONG (FlatSong.volume_curve), because
+#: the chips disagree: the AY-3-8910's DAC is LOGARITHMIC (~3 dB per level,
+#: measured amplitudes from AY_Emul/MAME), while the NES 2A03's DAC is LINEAR
+#: in envelope steps through a mildly-compressing mixer (computed from the
+#: NESdev pulse_out formula). Playing NES levels through the AY curve buries
+#: mid volumes (level 8: NES hears 0.575, AY 0.169); the old (v/15)^0.7
+#: perceptual curve was wrong for BOTH.
 _LEVEL_AMP = (0.0, 0.0137, 0.0205, 0.0291, 0.0423, 0.0618, 0.0847, 0.1369,
               0.1691, 0.2647, 0.3527, 0.4499, 0.5704, 0.6873, 0.8482, 1.0)
+_NES_AMP = (0.0, 0.078, 0.154, 0.229, 0.301, 0.372, 0.441, 0.509,
+            0.575, 0.640, 0.703, 0.765, 0.826, 0.885, 0.943, 1.0)
+_AMP_TABLES = {"log": _LEVEL_AMP, "nes": _NES_AMP}
+
+#: NES-mode channel balance, from the mixer's full-scale solo levels
+#: (pulse15 = 0.149, triangle = 0.246, noise15 = 0.174): the triangle is
+#: LOUDER than a max-volume pulse — the dominant bass — and the noise sits
+#: just above the pulses. (The "log" mode keeps _WAVE_GAIN's balance, which
+#: the AY's equal-channel mixer matches.)
+#: (scaled so all four channels at full volume sum inside clip headroom
+#: while keeping the hardware ratios 1 : 1.65 : 1.17)
+_NES_GAIN = {"pulse12": 0.68, "pulse25": 0.68, "pulse50": 0.68,
+             "pulse75": 0.68, "square": 0.68, "triangle": 1.12,
+             "nestri": 1.12, "sine": 0.68, "saw": 0.68, "noise": 0.79}
 
 
 @dataclass
@@ -83,6 +99,7 @@ class FlatSong:
     channels: List[FlatChannel]
     tempo_byte0: int
     subtick_s: float = 0.0       # exact period (free BPM); 0 = MCS byte grid
+    volume_curve: str = "log"    # level->amplitude mapping (rct.VOLUME_CURVES)
     posmap: List[tuple] = field(default_factory=list)   # per sub-tick:
     #                              (order_pos, pattern_idx, row) -- what the
     #                              tracker highlights/follows during playback
@@ -321,7 +338,8 @@ def flatten(song: RctSong) -> FlatSong:
         if brk is not None:
             start_row = brk
     return FlatSong(channels=chans, tempo_byte0=song.tempo_byte0,
-                    subtick_s=song.subtick_seconds, posmap=posmap)
+                    subtick_s=song.subtick_seconds, posmap=posmap,
+                    volume_curve=getattr(song, "volume_curve", "") or "log")
 
 
 # --- preview rendering (full effect fidelity) --------------------------------
@@ -336,6 +354,8 @@ def render_flat(flat: FlatSong, sr: int = 44100):
     total = int(n_sub * sps * sr) + 1
     voices = [np.zeros(total, dtype=np.float32) for _ in range(4)]
     rng = np.random.default_rng(0x51C7)
+    amp_table = _AMP_TABLES.get(flat.volume_curve, _LEVEL_AMP)
+    gains = _NES_GAIN if flat.volume_curve == "nes" else _WAVE_GAIN
 
     for c, ch in enumerate(flat.channels):
         buf = voices[c]
@@ -367,8 +387,9 @@ def render_flat(flat: FlatSong, sr: int = 44100):
             # (_LEVEL_AMP), so envelopes decay and quiet lines sit back the
             # way the hardware plays them.
             w = ch.wave[s] or "square"
-            gain = _WAVE_GAIN.get(w, 0.9)
-            amp = 0.30 * gain * _LEVEL_AMP[max(0, min(15, ch.vol[s]))]
+            gain = (gains.get("noise", 0.92) if ch.kind == "noise"
+                    else gains.get(w, 0.9))
+            amp = 0.30 * gain * amp_table[max(0, min(15, ch.vol[s]))]
             noise_mix = bool(ch.noise[s]) if s < len(ch.noise) else False
             tone_on = bool(ch.wave[s])
             # noise brightness follows pitch, darkened/brightened by the

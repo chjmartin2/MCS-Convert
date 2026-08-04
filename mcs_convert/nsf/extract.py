@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import drums
 from ..model import NoteEvent, Song, Track
+from ..rct import RctShape, RctShapeSeq
 from .apu import APUState
 from .cpu6502 import CPU6502, MemoryBus
 from .header import HEADER_SIZE, NSFHeader
@@ -381,7 +382,47 @@ def frames_to_song(header: NSFHeader, log: FrameLog, subsong: int,
     # importer's arbitrary-BPM capture) plays at the true source tempo instead
     # of the 0.042 placeholder (which was 1.5x off and swung the rhythm).
     song.tempo_tick_seconds = fpt / header.play_rate_hz
+    song.volume_curve = "nes"                       # 2A03: linear DAC + mixer
     timbres = log.timbres
+    shape_ids: Dict[tuple, int] = {}
+
+    def _contour_shape(vols: List[int], duties: List[int]) -> int:
+        """One note's per-frame volume contour + duty animation -> a deduped
+        SHAP id (0 = nothing worth keeping). The contour is normalized to its
+        peak (velocity carries the peak; the shape scales it), the constant
+        tail is stripped (hold-last covers it), and identical contours share
+        one shape — NES engines reuse a small set of instrument envelopes."""
+        peak = max(vols) if vols else 0
+        if peak <= 0:
+            return 0
+        norm = [max(0, min(15, round(v * 15 / peak))) for v in vols]
+        while len(norm) > 1 and norm[-1] == norm[-2]:
+            norm.pop()
+        norm = norm[:64]
+        wsel = [d + 1 for d in duties]               # WAVEFORM_IDS: pulse12=1..
+        if len(set(wsel)) <= 1:
+            wsel = []                                # duty never changed: the
+        else:                                        # note waveform covers it
+            while len(wsel) > 1 and wsel[-1] == wsel[-2]:
+                wsel.pop()
+            wsel = wsel[:64]
+        if norm == [15] and not wsel:
+            return 0                                 # flat full volume
+        key = (tuple(norm), tuple(wsel))
+        sid = shape_ids.get(key)
+        if sid is None:
+            if len(shape_ids) >= 250:
+                return 0
+            sid = len(shape_ids) + 1
+            shape_ids[key] = sid
+            sh = RctShape(name=f"nes-env{sid}"[:16],
+                          fps=header.play_rate_hz)
+            sh.seqs["volume"] = RctShapeSeq(values=norm, loop=-1)
+            if wsel:
+                sh.seqs["wavesel"] = RctShapeSeq(values=wsel, loop=-1)
+            song.shapes[sid] = sh
+        return sid
+
     chip_info = (("nes-pulse", None), ("nes-pulse", None), ("nes-triangle", "nestri"))
     for k, (name, events) in enumerate(zip(_CHANNEL_NAMES, runs)):
         chip, fixed_wf = chip_info[k]
@@ -404,6 +445,15 @@ def frames_to_song(header: NSFHeader, log: FrameLog, subsong: int,
                 vel = max(10, round((vol or 15) * 100 / 15))
                 effects["duty"] = duty & 3
                 duty_counts[duty & 3] += 1
+                # FIDELITY: the full per-frame contour (hardware envelope at
+                # its true 240 Hz decay, or the engine's software envelope
+                # table) and any mid-note duty animation, baked into a shape
+                # instead of flattened to the peak
+                sid = _contour_shape(
+                    [timbres[f][2 * k + 1] for f in range(frame, f1)],
+                    [timbres[f][2 * k] & 3 for f in range(frame, f1)])
+                if sid:
+                    effects["shape"] = sid
             track.add(NoteEvent(start_tick=start, duration_ticks=end - start,
                                 midi_note=midi, velocity=vel, waveform=wf,
                                 effects=effects))

@@ -27,6 +27,12 @@ VERSION = 1
 MODE_4TONE = 0                   # four tone channels
 MODE_3TONE_NOISE = 1             # three tone + one noise channel
 
+#: per-song volume curve (header byte 11): how level 0-15 maps to amplitude.
+#: "log" = the AY-3-8910's ~3dB/step logarithmic DAC (PT3/AY imports, and the
+#: default for legacy files and hand-authored songs); "nes" = the 2A03's
+#: linear DAC through its mildly-compressing mixer (NSF imports).
+VOLUME_CURVES = ("log", "nes")
+
 #: header target hints (what the song was authored for)
 TARGET_HINTS = ("any", "mcs", "tandy", "1voice", "4voice", "sb", "sbfm")
 
@@ -205,6 +211,7 @@ class RctSong:
     #                              BPM arbitrary: engines/exports use the exact
     #                              period, the MCS byte is just its nearest snap.
     speed: int = 4               # sub-ticks per row (4 = one row per 32nd)
+    volume_curve: str = "log"    # VOLUME_CURVES: level->amplitude mapping
     patterns: Dict[int, RctPattern] = field(default_factory=dict)
     order: List[int] = field(default_factory=lambda: [0])
     instruments: Dict[int, RctInstrument] = field(default_factory=dict)
@@ -289,7 +296,9 @@ def write_rct(song: RctSong) -> bytes:
                   TARGET_HINTS.index(song.target_hint),
                   song.tempo_byte0, song.speed])
     out += struct.pack("<H", song.subtick_us)        # exact tempo (0 = legacy)
-    out += bytes(5)                                  # reserved
+    curve = song.volume_curve if song.volume_curve in VOLUME_CURVES else "log"
+    out += bytes([VOLUME_CURVES.index(curve)])       # level->amplitude curve
+    out += bytes(4)                                  # reserved
 
     out += _chunk(b"SONG", _pad(song.title, 32) + _pad(song.author, 32) +
                   _pad(song.comment, 64))
@@ -491,7 +500,9 @@ def read_rct(data: bytes) -> RctSong:
                    else "any",
                    tempo_byte0=data[7],
                    subtick_us=struct.unpack_from("<H", data, 9)[0],
-                   speed=max(1, data[8]))
+                   speed=max(1, data[8]),
+                   volume_curve=VOLUME_CURVES[data[11]]
+                   if data[11] < len(VOLUME_CURVES) else "log")
     song.patterns.clear()
     song.instruments.clear()
 

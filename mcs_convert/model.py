@@ -118,6 +118,9 @@ class Song:
     # Importer-captured arpeggio tables (index -> rct.RctOrnament); notes
     # reference one via effects["orn"].
     ornaments: dict = field(default_factory=dict)
+    # The source chip's level->amplitude curve ("" = default "log"): "log" =
+    # AY ~3dB/step DAC, "nes" = 2A03 linear DAC + mixer. See rct.VOLUME_CURVES.
+    volume_curve: str = ""
 
     def add_track(self, track: Track) -> Track:
         self.tracks.append(track)

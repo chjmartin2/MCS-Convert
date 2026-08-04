@@ -40,6 +40,7 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
     if tick_s > 0:
         rct.subtick_us = max(1, min(65535, round(tick_s / 4.0 * 1_000_000)))
         rct.tempo_byte0 = rct.mcs_tempo_byte()
+    rct.volume_curve = getattr(song, "volume_curve", "") or "log"
     rct.patterns.clear()
     rct.instruments.clear()
 
@@ -214,6 +215,7 @@ def rct_to_universal(rct: RctSong) -> Song:
     tick contour; the noise channel becomes a kind='noise' track."""
     flat = flatten(rct)
     song = Song(title=rct.title, source="rct")
+    song.volume_curve = rct.volume_curve
     ticks = flat.total_subs // 4
     for c, ch in enumerate(flat.channels):
         kind = ch.kind

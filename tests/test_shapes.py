@@ -200,6 +200,52 @@ def test_render_volume_follows_hardware_log_curve():
     assert 0.12 < ratio < 0.22, f"level 8 / level 15 = {ratio:.2f}"
 
 
+def test_nes_volume_curve_selected_per_song():
+    # NSF imports render through the NES linear/mixer curve; PT3/legacy songs
+    # keep the AY log curve — one global table buried NES mid volumes
+    import numpy as np
+
+    def peak_at(vol, curve):
+        s = R.RctSong(tempo_byte0=0x80, speed=4, volume_curve=curve)
+        pat = R.RctPattern(rows=4)
+        pat.cell(0, 0).note = R.midi_to_note(60)
+        pat.cell(0, 0).inst = 1
+        pat.cell(0, 0).vol = vol + 1
+        s.patterns = {0: pat}
+        s.order = [0]
+        s.instruments = {1: R.RctInstrument()}
+        m, _ = render_flat(flatten(s), sr=8000)
+        return float(np.abs(m).max())
+
+    nes = peak_at(8, "nes") / peak_at(15, "nes")
+    log = peak_at(8, "log") / peak_at(15, "log")
+    assert 0.52 < nes < 0.63, f"NES level 8 ratio {nes:.2f}"    # ~0.575
+    assert 0.12 < log < 0.22, f"AY level 8 ratio {log:.2f}"     # ~0.169
+
+
+def test_volume_curve_survives_the_file_and_defaults_log():
+    s = R.RctSong(volume_curve="nes")
+    assert R.read_rct(R.write_rct(s)).volume_curve == "nes"
+    assert R.read_rct(R.write_rct(R.RctSong())).volume_curve == "log"
+
+
+def test_nes_import_sets_curve_and_captures_shapes():
+    p = os.path.join(SAMPLES, "mega-man-2-nes-[NSF-ID2018].nsf")
+    if not os.path.exists(p):
+        import pytest
+        pytest.skip("no mega man 2 sample")
+    from mcs_convert.nsf.extract import extract_song
+    song, b0 = extract_song(p, subsong=1)
+    assert song.volume_curve == "nes"
+    assert song.shapes, "no NES envelope shapes captured"
+    assert any("shape" in n.effects for t in song.tracks for n in t.notes)
+    for sh in song.shapes.values():
+        assert 59.0 < sh.fps < 61.0                  # NTSC frame clock
+    rct = song_to_rct(song, tempo_byte0=b0)
+    assert rct.volume_curve == "nes"
+    assert any(ins.shape for ins in rct.instruments.values())
+
+
 def test_velocity_roundtrips_exactly():
     # velocity is the 0-100 scale everywhere (100 = full): a PT3 channel
     # volume must survive Song -> RctSong exactly, not land ~21% low (/127)
