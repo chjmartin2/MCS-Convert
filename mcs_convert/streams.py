@@ -196,6 +196,17 @@ def _spk4_pitch_to_incs(stream: bytes, fs: float) -> bytes:
 _ARP_STEP = 0.016
 _ARP_MAX_SUBDIV = 6              # cap the finer-grid factor (bounds stream size)
 
+#: the carousel's SALIENCE GATE. The fidelity capture keeps voices "sounding"
+#: through decay tails, noise-masked drum frames, and self-arpeggiating
+#: ornaments -- and a 1-bit carousel with no volume gives all of them equal
+#: time, hashing the chord. A voice joins only when it is within ~10 dB of
+#: the loudest sounding voice (through the song's CHIP curve, so an AY level
+#: 8 at -15 dB drops out while an NES level 8 at -5 dB stays), the set is
+#: capped at the most salient members (loudest, then highest), and a fresh
+#: attack interrupts the cycle so the melody stays articulate.
+_ARP_GATE = 0.316                # ~-10 dB of the loudest voice
+_ARP_CAP = 4                     # carousel members at most
+
 
 def mono_stream(flat: FlatSong, arp: bool = True,
                 viz: bool = True) -> Tuple[bytes, int, float]:
@@ -251,15 +262,37 @@ def mono_stream(flat: FlatSong, arp: bool = True,
         for port, val in writes:
             out.extend((port & 0xFF, val & 0xFF))
 
+    amp_tab = _AMP_TABLES.get(flat.volume_curve, _LEVEL_AMP)
     for row in rows:
-        tone = [p for v, (p, vol, _o, _w) in enumerate(row)
-                if p is not None and not (v == 3 and noise)]
+        # ---- the salience gate: loud, pitched, MUSICAL voices only ----------
+        cands = []                                   # (amp, pitch, onset)
+        for v, (p, vol, onset, wave) in enumerate(row):
+            if p is None or (v == 3 and noise):
+                continue
+            if not wave:                             # tone-masked noise frame:
+                continue                             # drums are not chord tones
+            amp = amp_tab[max(0, min(15, vol))]
+            if amp > 0.0:
+                cands.append((amp, p, onset))
+        onset_pick = None
+        if cands:
+            loudest = max(a for a, _p, _o in cands)
+            cands = [c for c in cands if c[0] >= loudest * _ARP_GATE]
+            cands.sort(key=lambda c: (-c[0], -c[1]))  # loudest, then highest
+            cands = cands[:_ARP_CAP]
+            # onset interrupt: a fresh attack takes the next slot immediately
+            onset_pick = next((p for _a, p, o in cands if o), None)
+        tone = [p for _a, p, _o in cands]
         ups = sorted({octave_up_to_floor(round(p)) for p in tone}) if arp else None
         for _slot in range(n_sub):                   # N arp slots per sub-tick
             if not tone:
                 emit(None)
             elif arp:
-                emit(float(ups[(idx // stride) % len(ups)]))
+                if onset_pick is not None:
+                    emit(float(octave_up_to_floor(round(onset_pick))))
+                    onset_pick = None
+                else:
+                    emit(float(ups[(idx // stride) % len(ups)]))
                 idx += 1
             else:
                 emit(float(max(tone)))

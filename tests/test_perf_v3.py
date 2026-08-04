@@ -4,7 +4,8 @@ from mcs_convert import dosplayer as D
 from mcs_convert import rct as R
 from mcs_convert.effects import flatten
 from mcs_convert.streams import (_sb_curve_level, _sn_attenuation, build_com,
-                                 perf_chunks, spk4_stream, tandy_stream)
+                                 mono_stream, perf_chunks, spk4_stream,
+                                 tandy_stream)
 
 
 def _unpack_record_byte(packed: int):
@@ -119,6 +120,85 @@ def test_com_build_remaps_ids_onto_a_per_song_bank():
     com = build_com(_song("saw"), "4voice", sb=True)
     assert D._sb_wave_bank("saw") in com             # the song's bank present
     assert D._sb_wave_bank("triangle") not in com    # unused waves left out
+
+
+# ---- the 1-voice arp salience gate ------------------------------------------
+
+def _arp_song(vols=(15, 15), notes=(60, 64), start2=0, shape_mix=None):
+    s = R.RctSong(tempo_byte0=0x80, speed=4, volume_curve="log")
+    pat = R.RctPattern(rows=8)
+    pat.cell(0, 0).note = R.midi_to_note(notes[0])
+    pat.cell(0, 0).inst = 1
+    pat.cell(0, 0).vol = vols[0] + 1
+    pat.cell(start2, 1).note = R.midi_to_note(notes[1])
+    pat.cell(start2, 1).inst = 2 if shape_mix else 1
+    pat.cell(start2, 1).vol = vols[1] + 1
+    s.patterns = {0: pat}
+    s.order = [0]
+    s.instruments = {1: R.RctInstrument()}
+    if shape_mix:
+        sh = R.RctShape(fps=50.0)
+        sh.seqs["mix"] = R.RctShapeSeq(values=[shape_mix], loop=0)
+        s.shapes[1] = sh
+        s.instruments[2] = R.RctInstrument(shape=1)
+    return s
+
+
+def _dividers(stream: bytes):
+    """All PIT channel-2 divider words written, in order."""
+    out, i = [], 0
+    while i < len(stream):
+        n = stream[i]
+        i += 1
+        pend = []
+        for _ in range(n):
+            port, val = stream[i], stream[i + 1]
+            i += 2
+            if port == 0x42:
+                pend.append(val)
+        for k in range(0, len(pend) - 1, 2):
+            out.append(pend[k] | (pend[k + 1] << 8))
+    return out
+
+
+def test_arp_gate_drops_quiet_decay_tails():
+    # AY level 3 is ~-31 dB: far outside the 10 dB window of a level-15 voice
+    loud = mono_stream(flatten(_arp_song(vols=(15, 3))), arp=True)[0]
+    assert len(set(_dividers(loud))) == 1, "quiet tail entered the carousel"
+    both = mono_stream(flatten(_arp_song(vols=(15, 13))), arp=True)[0]
+    assert len(set(_dividers(both))) == 2, "a loud chord member was dropped"
+
+
+def test_arp_gate_drops_noise_masked_frames():
+    s = _arp_song(shape_mix=R.SHAPE_MIX_NOISE)       # voice 2: tone masked
+    stream = mono_stream(flatten(s), arp=True)[0]
+    assert len(set(_dividers(stream))) == 1, "a drum frame entered the carousel"
+
+
+def test_arp_onset_interrupt_plays_the_attack_first():
+    # voice 1 holds C-4 from row 0; voice 2 attacks E-4 at row 2 (sub 8):
+    # the attack's pitch must sound on its first slot, not wait its turn
+    s = _arp_song(vols=(15, 15), notes=(60, 64), start2=2)
+    stream, total, tick_s = mono_stream(flatten(s), arp=True)
+    import math
+    div_e = round(D._PIT_HZ / (440.0 * 2 ** ((64 - 69) / 12)))
+    # walk to the record for sub-tick 8 and take the divider written there
+    i = rec = 0
+    at_onset = None
+    while i < len(stream):
+        n = stream[i]
+        i += 1
+        pend = []
+        for _ in range(n):
+            port, val = stream[i], stream[i + 1]
+            i += 2
+            if port == 0x42:
+                pend.append(val)
+        if rec == 8 and len(pend) >= 2:
+            at_onset = pend[0] | (pend[1] << 8)
+        rec += 1
+    assert at_onset is not None and abs(at_onset - div_e) <= 1, \
+        f"onset slot played divider {at_onset}, wanted E-4 {div_e}"
 
 
 def test_rcplay_carries_all_eight_banks():
