@@ -22,12 +22,42 @@ from typing import Dict, List, Optional, Tuple
 
 from . import dosplayer as D
 from .audio import midi_to_freq
-from .effects import FlatSong, flatten
+from .effects import _AMP_TABLES, _LEVEL_AMP, FlatSong, flatten
 from .mcs.reader import tick_seconds_for
 from .rct import (PERF_1VOICE, PERF_4VOICE, PERF_SBFM, PERF_TANDY, RctSong,
                   make_perf)
 
 _ARP_FLOOR = 110.0               # 1-voice arp: octave-up below this (audio.py)
+
+
+# --- chip-curve level mapping (the DOS side of the volume-curve fix) ---------
+# The flattened vol arrays are 0-15 LEVELS in the source chip's own DAC law
+# (FlatSong.volume_curve: AY ~3dB/step log, NES linear+mixer). Each DOS device
+# maps a level to what its OWN hardware can do -- computed here at build time
+# so the engines stay dumb: the SB DAC has 8 LINEAR amplitude banks, the SN
+# attenuator is 2 dB/step, the OPL total-level rides the same linear 0-7 lvl.
+
+def _amp_of(vol: int, curve: str) -> float:
+    """Level 0-15 -> amplitude 0..1 through the song's chip curve."""
+    return _AMP_TABLES.get(curve, _LEVEL_AMP)[max(0, min(15, vol))]
+
+
+def _sb_curve_level(vol: int, curve: str) -> int:
+    """Level -> the SB engine's linear DAC step (1..7; sounding never 0)."""
+    if vol <= 0:
+        return 0
+    return max(1, min(D._SB_LEVELS - 1,
+                      round(_amp_of(vol, curve) * (D._SB_LEVELS - 1))))
+
+
+def _sn_attenuation(vol: int, curve: str) -> int:
+    """Level -> SN76489 attenuation (2 dB per step, 15 = silent)."""
+    if vol <= 0:
+        return 15
+    amp = _amp_of(vol, curve)
+    if amp <= 0.0045:                                # below the 15x2dB floor
+        return 15
+    return max(0, min(15, round(-20.0 * math.log10(amp) / 2.0)))
 
 
 def _fold_4tone(flat: FlatSong) -> List[Tuple[Optional[float], int, bool, str]]:
@@ -89,20 +119,27 @@ def _hz_to_midi(hz: float) -> float:
     return 69.0 + 12.0 * math.log2(hz / 440.0)
 
 
-def spk4_stream(flat: FlatSong) -> Tuple[bytes, int]:
+def spk4_stream(flat: FlatSong,
+                wave_ids: Optional[Dict[str, int]] = None) -> Tuple[bytes, int]:
     """(stream, total_subs) in the 4-voice engine's record format, with
-    PITCH-CODED note words (v2). Emits a record only when a voice's
-    (pitch, level) changes or it re-attacks, so held notes cost nothing and
-    slides are one small record per sub-tick. The noise voice's word encodes
-    its LFSR clock frequency the same way (it converts identically)."""
+    PITCH-CODED note words and per-record WAVE ids (v3). The packed byte is
+    [7]=wave bit 2, [6:4]=level 0-7, [3:2]=wave bits 1:0, [1:0]=voice — the
+    SB DAC picks the voice's volume bank AND waveform from it (duty
+    animation, nestri, env-bass saw); the 1-bit speaker engine masks the
+    voice and ignores the rest. `wave_ids` maps waveform names to bank ids
+    (default: the canonical 8; .COM builds pass a per-song remap). Emits a
+    record only when a voice's (pitch, level, wave) changes or it
+    re-attacks. The noise voice's word encodes its LFSR clock frequency."""
+    ids = D._SPK4_WAVE_IDS if wave_ids is None else wave_ids
     rows = _voice_rows(flat)
     noise = flat.channels[3].kind == "noise"
-    last: List[Tuple[int, int]] = [(0, 0)] * 4       # engines start silent
+    last: List[Tuple[int, int, int]] = [(0, 0, 0)] * 4   # engines start silent
     out = bytearray()
     for s, row in enumerate(rows):
         recs = []
         for v in range(4):
-            pitch, vol, onset, _wave = row[v]
+            pitch, vol, onset, wave = row[v]
+            wid = 0
             if pitch is None:
                 word = lvl = viz = 0
             elif v == 3 and noise:
@@ -110,18 +147,20 @@ def spk4_stream(flat: FlatSong) -> Tuple[bytes, int]:
                 word = _pitch_word(_hz_to_midi(
                     D._SPK4_NOISE_BRIGHT_HZ if bright
                     else D._SPK4_NOISE_DARK_HZ))
-                lvl = D._sb_level(round(vol * 127 / 15)) if vol else 0
+                lvl = _sb_curve_level(vol, flat.volume_curve)
                 viz = D._NOISE_VIZ_P
             else:
                 word = _pitch_word(pitch)
-                lvl = D._sb_level(round(vol * 127 / 15)) if vol else 0
+                lvl = _sb_curve_level(vol, flat.volume_curve)
                 viz = D._viz_period(midi_to_freq(pitch))
-            if (word, lvl) != last[v] or onset:
-                recs.append((v, word, lvl, viz if word else 0))
-                last[v] = (word, lvl)
+                wid = ids.get(wave, 0) & 0x07
+            if (word, lvl, wid) != last[v] or onset:
+                recs.append((v, word, lvl, wid, viz if word else 0))
+                last[v] = (word, lvl, wid)
         out.append(len(recs))
-        for v, word, lvl, viz in recs:
-            out += bytes([(v & 0x0F) | ((lvl & 0x0F) << 4),
+        for v, word, lvl, wid, viz in recs:
+            out += bytes([(v & 0x03) | ((wid & 0x03) << 2) |
+                          ((lvl & 0x07) << 4) | ((wid & 0x04) << 5),
                           word & 0xFF, (word >> 8) & 0xFF, viz & 0xFF])
     out.append(4)                                    # trailing all-off sub-tick
     for v in range(4):
@@ -249,8 +288,8 @@ def sbfm_stream(flat: FlatSong) -> Tuple[bytes, int]:
             pitch, vol, onset, _wave = row[v]
             word = D._opl_note_word(midi_to_freq(pitch)) if pitch is not None else 0
             if word != last_word[v] or (onset and pitch is not None):
-                lvl = D._sb_level(round(vol * 127 / 15)) if (pitch is not None
-                                                            and vol) else 0
+                lvl = (_sb_curve_level(vol, flat.volume_curve)
+                       if pitch is not None else 0)
                 viz = D._viz_period(midi_to_freq(pitch)) if pitch is not None else 0
                 recs.append((v, word, lvl, viz))
                 last_word[v] = word
@@ -307,7 +346,9 @@ def tandy_stream(flat: FlatSong, viz: bool = True) -> Tuple[bytes, int]:
                 last_div[ch] = n
                 if viz:
                     writes.append((D._VIZ_PORT | ch, D._viz_period(freq)))
-            att = 15 - vol                            # SN: 0 loud .. 15 silent
+            # SN attenuation from the song's chip curve (2 dB per step): an
+            # AY level 8 really is ~15 dB down, an NES level 8 only ~5 dB
+            att = _sn_attenuation(vol, flat.volume_curve)
             if att != last_att[ch]:
                 writes.append((D._SN76489, 0x80 | (ch << 5) | 0x10 | (att & 0x0F)))
                 last_att[ch] = att
@@ -380,9 +421,10 @@ def perf_chunks(song: RctSong, mix_rate: Optional[int] = None) -> Dict[int, byte
     st, tt = tandy_stream(flat)
     sf, tf = sbfm_stream(flat)                        # (all-off tail too)
     return {
-        # v2 = pitch-coded: div4/samps are the AUTHOR'S intended rate; the
+        # v3 = pitch-coded + per-record wave ids (canonical banks; RCPLAY
+        # embeds all 8): div4/samps are the AUTHOR'S intended rate; the
         # player may convert for a different runtime-chosen rate at load
-        PERF_4VOICE: make_perf(PERF_4VOICE, div4, samps, t4, s4, version=2),
+        PERF_4VOICE: make_perf(PERF_4VOICE, div4, samps, t4, s4, version=3),
         PERF_1VOICE: make_perf(PERF_1VOICE, _subtick_divider(ts1), 1, t1 + 1,
                                s1 + _sil(D._spk_note_off())),
         PERF_TANDY: make_perf(PERF_TANDY, sdiv, 1, tt + 1,
@@ -439,16 +481,26 @@ def build_com(song: RctSong, mode: str, mix_rate: Optional[int] = None,
             return com
         div = D._spk4_div_for(mix_rate)
         fs = D._PIT_HZ / div
-        stream, total = spk4_stream(flat)
-        stream = _spk4_pitch_to_incs(stream, fs)      # bake at the build rate
-        samps = max(1, min(65535, round(fs * subtick_s)))
-        wave_table = b""
-        scope_wave = "square"
+        wave_table, scope_wave, wave_ids = b"", "square", None
         if sb:
             waves = [w for ch in flat.channels for w in ch.wave
                      if w and ch.kind == "tone"]
             scope_wave = max(set(waves), key=waves.count) if waves else "square"
-            wave_table = D._sb_wave_bank(scope_wave)
+            # a per-song bank: only the waveforms this song sounds, with the
+            # stream's wave ids remapped onto it (RCPLAY carries all 8;
+            # a .COM shouldn't spend 16 KB when the song uses two)
+            used: List[str] = []
+            for w in waves:
+                cw = "square" if w == "pulse50" else w
+                if cw in D._SPK4_WAVE_IDS and cw not in used:
+                    used.append(cw)
+            used = used[:8] or ["square"]
+            wave_ids = {w: i for i, w in enumerate(used)}
+            wave_ids["pulse50"] = wave_ids.get("square", 0)
+            wave_table = b"".join(D._sb_wave_bank(w) for w in used)
+        stream, total = spk4_stream(flat, wave_ids=wave_ids)
+        stream = _spk4_pitch_to_incs(stream, fs)      # bake at the build rate
+        samps = max(1, min(65535, round(fs * subtick_s)))
         com = D._assemble_spk4(div, samps, total, stream, vis, skip, b"",
                                False, sb, sb_port, wave_table, scope_wave, False)
         if len(com) > _COM_CAP:

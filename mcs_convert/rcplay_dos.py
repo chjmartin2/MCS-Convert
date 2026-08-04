@@ -113,7 +113,7 @@ BUILDS = (("4voice", "", True, False, False),       # 0 FG
           ("4voice", "combo", False, True, True),    # 9 SBFM (MLT/VU/none)
           ("4voice", "vga", False, True, False))     # 10 SBDACV (real VGA scope, direct)
 
-_BANK_OWNER = 8                  # SBDAC embeds the 4 KB wavetable bank...
+_BANK_OWNER = 8                  # SBDAC embeds the 16 KB 8-wave bank...
 _SHARED_BANK = (9, 10)           # ...SBFM + SBDACV reference it (label only)
 _SHARED_BUF = (10,)              # SBDACV also shares SBDAC's 1 KB DMA ring
 _STREAM_SEG = 0x2000             # streams load at CS+0x2000 (past the 64 KB
@@ -143,7 +143,9 @@ def _assemble_build(mode: str, vis: str, fg: bool, sb: bool, fm: bool,
             return D._assemble_spk4_fg(1193, 1, b"", D._FG_FS, org=org,
                                        stream_at=stream_at)
         if mode == "4voice":
-            bank = (D._sb_wave_bank("square")
+            # the full canonical 8-wave bank (16 KB): PERF v3 wave ids index
+            # it directly, so any song's duty/nestri/saw notes just work
+            bank = (D._sb_wave_bank_all()
                     if sb and bank_at is None else b"")
             # "combo" = the live-dispatch body (V cycles the displays mid-song).
             # FM has no real oscilloscope (the OPL makes the sound, the CPU sees
@@ -415,11 +417,12 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
 
     a.label("gotperf")
     a.db(0xA0).abs16("phdr", 1)                      # stream version: 1 is
-    a.db(0x3C, 0x01).db(0x74).rel8("gp_v")           # device-ready; 2 is the
-    a.db(0x3C, 0x02)                                 # pitch-coded 4voice
-    _jne_far(a, "h_e_fmt")                           # stream (converted at
+    a.db(0x3C, 0x01).db(0x74).rel8("gp_v")           # device-ready; 2/3 are
+    a.db(0x3C, 0x02).db(0x74, 0x07)                  # pitch-coded 4voice (3
+    a.db(0x3C, 0x03)                                 # adds per-record wave
+    _jne_far(a, "h_e_fmt")                           # banks), converted at
     a.db(0x80, 0x3E).abs16("p_want").db(0x03)        # load for the chosen
-    _jne_far(a, "h_e_fmt")                           # mix rate)
+    _jne_far(a, "h_e_fmt")                           # mix rate
     a.label("gp_v")
     # ---- capacity: the stream loads FAR (CS+0x2000 up to the top of memory);
     # paragraphs needed = (32-bit length + 15) >> 4 vs the PSP's top-of-memory
@@ -471,8 +474,10 @@ def _build_loader(labels: List[dict], orgs: List[int], heap: int,
     # samples/sub-tick rescale and the stream converts to increments in place
     a.db(0xA1).abs16("phdr", 2).db(0xA3).abs16("e_div")
     a.db(0xA1).abs16("phdr", 4).db(0xA3).abs16("e_samps")
-    a.db(0x80, 0x3E).abs16("phdr", 1).db(0x02)       # pitch-coded?
-    a.db(0x74, 0x03).db(0xE9).rel16("nc_done")       # v1: nothing to convert
+    a.db(0x80, 0x3E).abs16("phdr", 1).db(0x02)       # pitch-coded (v2/v3)?
+    a.db(0x73, 0x03).db(0xE9).rel16("nc_done")       # jae: v1 has nothing to
+    #                                                  convert (wave bits ride
+    #                                                  the untouched byte 0)
     a.db(0xA0).abs16("v_rate")
     a.db(0x08, 0xC0).db(0x74).rel8("nc_tab")         # AUTO -> author's rate
     a.db(0xB4, 0x00).db(0x01, 0xC0).db(0x89, 0xC6)   # si = setting * 2

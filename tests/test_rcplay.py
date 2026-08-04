@@ -34,8 +34,9 @@ def test_rcplay_builds_and_is_com_sized():
     com = RP.build_rcplay()
     # loader + 11 engines, three of which are live-cycle combos (each embeds
     # the text5/vu[/vga] renderer set -- they bind to their body's state, so
-    # the code can't be shared across bodies); must still fit one .COM segment
-    assert 20 * 1024 < len(com) < 56 * 1024
+    # the code can't be shared across bodies) + the 16 KB 8-wave PERF v3
+    # bank the SBDAC body owns; must still fit one .COM segment
+    assert 20 * 1024 < len(com) < 62 * 1024
     # streams load FAR (CS+0x2000, up to top of conventional memory), so the
     # .COM segment only has to hold the code itself
     assert len(com) < 0xFF00
@@ -205,8 +206,8 @@ def test_loader_file_walk_simulated_on_a_real_rct(tmp_path):
             if ph[0] != want_target:
                 seek_cur(size - 16)          # skipperf
                 continue
-            # v2 (pitch-coded) is the 4voice stream; everything else is v1
-            assert ph[1] == (2 if want_target == R.PERF_4VOICE else 1)
+            # v3 (pitch-coded + wave ids) is the 4voice stream; the rest is v1
+            assert ph[1] == (3 if want_target == R.PERF_4VOICE else 1)
             slen = struct.unpack_from("<I", ph, 12)[0]
             return read(slen)                # the stream RCPLAY loads
 

@@ -446,10 +446,12 @@ def make_perf(target: int, divider: int, samps_per_sub: int, total_subs: int,
     header's divider). 2 (4voice only) = PITCH-CODED events -- each note word
     is 8.8 fixed-point MIDI instead of a rate-specific phase increment, so
     the player converts to increments at LOAD time for a runtime-chosen mix
-    rate (the header divider is the author's intended default)."""
+    rate (the header divider is the author's intended default). 3 = v2 plus
+    per-record WAVE ids packed into the record byte's spare bits (the SB DAC
+    picks the waveform bank per note; other engines ignore them)."""
     if target not in PERF_TARGETS:
         raise ValueError(f"unknown PERF target {target}")
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError(f"unknown PERF stream version {version}")
     if len(stream) > _MAX_STREAM:
         raise ValueError(
@@ -471,7 +473,7 @@ def parse_perf(payload: bytes) -> dict:
     if len(payload) < 16:
         raise ValueError("PERF chunk too short")
     target, ver = payload[0], payload[1]
-    if ver not in (1, 2):
+    if ver not in (1, 2, 3):
         raise ValueError(f"PERF stream version {ver} not supported")
     divider, samps, total = struct.unpack_from("<HHH", payload, 2)
     viz = bool(payload[8] & 1)

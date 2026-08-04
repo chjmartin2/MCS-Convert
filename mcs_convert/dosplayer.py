@@ -2601,6 +2601,45 @@ def _sb_wave_bank(waveform: str) -> bytes:
                     for v in range(_SB_LEVELS))
 
 
+#: PERF v3 canonical wave ids: 3 bits in the record's packed byte select one
+#: of 8 volume banks (square and pulse50 share id 0 -- identical duty), so a
+#: note's REAL waveform reaches the SB DAC: NES duty animation, the nestri
+#: triangle, AY env-bass saw. Standalone .COMs remap ids onto a smaller
+#: per-song bank; RCPLAY embeds the full canonical set.
+_SPK4_WAVE_ORDER = ("square", "pulse12", "pulse25", "pulse75",
+                    "triangle", "nestri", "sine", "saw")
+_SPK4_WAVE_IDS = {w: i for i, w in enumerate(_SPK4_WAVE_ORDER)}
+_SPK4_WAVE_IDS["pulse50"] = 0
+
+
+def _sb_wave_bank_all() -> bytes:
+    """Every canonical waveform's volume bank, in id order (8 x 2 KB)."""
+    return b"".join(_sb_wave_bank(w) for w in _SPK4_WAVE_ORDER)
+
+
+def _emit_sb_wave_ptr(a: "_Asm") -> None:
+    """DL = the record's packed byte, BX = voice*2. Sets the voice's table:
+    [wptr+bx] = wavetbl + ((wave << 3) | level) * 256.
+
+    PERF v3 packs [7]=wave bit 2, [6:4]=level 0-7, [3:2]=wave bits 1:0,
+    [1:0]=voice; v1/v2 streams carry ZERO wave bits and land in bank 0
+    (square) -- old files play exactly as before. Clobbers AL, DX."""
+    a.db(0x88, 0xD6)                                 # mov dh,dl
+    a.db(0x80, 0xE6, 0x70)                           # and dh,0x70 (level field)
+    a.db(0xD0, 0xEE, 0xD0, 0xEE, 0xD0, 0xEE, 0xD0, 0xEE)   # dh >>= 4 -> level
+    a.db(0x88, 0xD0)                                 # mov al,dl
+    a.db(0x24, 0x0C)                                 # wave bits 1:0 (at <<2)
+    a.db(0xD0, 0xE0)                                 # shl al,1 -> wave_low<<3
+    a.db(0x08, 0xC6)                                 # or dh,al
+    a.db(0x88, 0xD0)                                 # mov al,dl
+    a.db(0x24, 0x80)                                 # wave bit 2 (at <<7)
+    a.db(0xD0, 0xE8, 0xD0, 0xE8)                     # shr al,2 -> bit 5
+    a.db(0x08, 0xC6)                                 # or dh,al = (wave<<3)|lvl
+    a.db(0x30, 0xD2)                                 # xor dl,dl (dx = *256)
+    a.db(0x81, 0xC2).abs16("wavetbl")                # + the bank base
+    a.db(0x89, 0x97).abs16("wptr")                   # this voice's table ptr
+
+
 def _sb_level(velocity: int) -> int:
     """Note velocity (0-127) -> a volume level. A sounding note never falls to
     level 0 (silence) -- that's what a note-OFF is for."""
@@ -2767,14 +2806,11 @@ def _emit_sb_block_isr(a: "_Asm", sb_port: int, total_subs: int,
     a.db(0x26, 0xAC).db(0x88, 0xC1).db(0x30, 0xED)   # es: lodsb (nchanges); cx
     a.db(0xE3).rel8("sd_noev")
     a.label("sd_evl")
-    a.db(0x26, 0xAC).db(0x88, 0xC2)                  # es: voice | level<<4
-    a.db(0x24, 0x0F).db(0x30, 0xE4)
-    a.db(0x89, 0xC7)                                 # di = voice (ours is saved)
+    a.db(0x26, 0xAC).db(0x88, 0xC2)                  # es: the packed byte
+    a.db(0x24, 0x03).db(0x30, 0xE4)                  # voice = low 2 bits (the
+    a.db(0x89, 0xC7)                                 # rest is level + wave)
     a.db(0x89, 0xC3).db(0x01, 0xDB)                  # bx = voice*2
-    a.db(0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA)   # level -> table:
-    a.db(0x88, 0xD6).db(0x30, 0xD2)                  # dx = level*256
-    a.db(0x81, 0xC2).abs16("wavetbl")
-    a.db(0x89, 0x97).abs16("wptr")                   # [wptr+bx] = table
+    _emit_sb_wave_ptr(a)                             # level+wave -> the table
     a.db(0x26, 0xAD)                                 # es: lodsw (the note word)
     a.db(0x89, 0x87).abs16("inc")                    # [inc+bx] = ax (no phase
     a.db(0x26, 0xAC).db(0x88, 0x85).abs16("viz")     # reset: continuous retune)
@@ -3236,17 +3272,14 @@ def _assemble_spk4(divider: int, samps_per_sub: int, total_subs: int,
         else:
             a.db(0xE3).rel8("sp_noev")                   # jcxz noev
         a.label("sp_evl")
-        a.db(0x26, 0xAC)                                 # es: lodsb (voice | level<<4)
+        a.db(0x26, 0xAC)                                 # es: lodsb (packed byte)
         a.db(0x88, 0xC2)                                 # mov dl,al (keep the packed byte)
-        a.db(0x24, 0x0F).db(0x30, 0xE4)                  # and al,0x0F (voice); xor ah,ah
+        a.db(0x24, 0x03).db(0x30, 0xE4)                  # and al,0x03 (voice); xor ah,ah
         a.db(0x89, 0xC7)                                 # mov di,ax (voice: byte index)
         a.db(0x89, 0xC3).db(0x01, 0xDB)                 # mov bx,ax; add bx,bx (voice*2: word)
         if sb and wave_table:
-            # the note's volume level picks this voice's wavetable: base + level*256
-            a.db(0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA, 0xD0, 0xEA)   # shr dl,1 x4 -> level
-            a.db(0x88, 0xD6).db(0x30, 0xD2)              # mov dh,dl; xor dl,dl (dx=level*256)
-            a.db(0x81, 0xC2).abs16("wavetbl")            # add dx, wavetbl
-            a.db(0x89, 0x97).abs16("wptr")               # [wptr+bx] = dx
+            # the note's level AND waveform pick this voice's table (PERF v3)
+            _emit_sb_wave_ptr(a)
         a.db(0x26, 0xAD)                                 # es: lodsw (the note word)
         if fm:
             # FM build: EVERY voice is on the OPL2 -- voices 0..2 are melodic
@@ -3500,7 +3533,8 @@ def _assemble_spk4_fg(subtick_div: int, total_subs: int, stream: bytes,
     a.db(0x26, 0x8A, 0x0C).db(0x30, 0xED).db(0x46)   # mov cl,es:[si]; ch=0; si++
     a.db(0xE3).rel8("tskip")                         # jcxz tskip (no changes)
     a.label("tevl")
-    a.db(0x26, 0x8A, 0x04).db(0x24, 0x0F)            # mov al,es:[si] (voice)
+    a.db(0x26, 0x8A, 0x04).db(0x24, 0x03)            # mov al,es:[si] (voice: low
+    #                                                  2 bits; rest = level+wave)
     a.db(0x88, 0xC3).db(0x30, 0xFF).db(0xD1, 0xE3)   # mov bl,al; xor bh,bh; shl bx,1
     a.db(0x26, 0x8B, 0x44, 0x01)                     # mov ax,es:[si+1] (raw inc)
     a.db(0x51)                                       # push cx (record counter)
