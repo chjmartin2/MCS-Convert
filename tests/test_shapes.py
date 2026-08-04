@@ -277,6 +277,25 @@ def test_ornament_base_not_double_applied():
         "ornament base offset is baked into the note again"
 
 
+def test_plain_note_does_not_inherit_the_previous_ornament():
+    # Oxx persists on an RCT channel: a note captured WITHOUT an ornament must
+    # write an explicit O00 after an ornamented one, or the whole melody
+    # arpeggiates (i_was_made_for_lovin's hook played up to an octave sharp)
+    song = Song(title="t")
+    song.ornaments[1] = R.RctOrnament(steps=[12, 7, 3, 0], loop=0, fps=50.0)
+    tr = Track(name="A", waveform="square")
+    tr.add(NoteEvent(start_tick=0, duration_ticks=4, midi_note=60,
+                     effects={"orn": 1}))
+    tr.add(NoteEvent(start_tick=4, duration_ticks=4, midi_note=64))  # plain
+    song.add_track(tr)
+    rct = song_to_rct(song)
+    c = rct.patterns[0].cell(4, 0)
+    assert (c.fx, c.param) == (R.FX_ORNAMENT, 0), "no explicit ornament-off"
+    flat = flatten(rct)
+    plain = {round(p) for p in flat.channels[0].pitch[16:32] if p is not None}
+    assert plain == {64}, f"plain note arpeggiated: {sorted(plain)}"
+
+
 def test_env_pitch_override_only_when_tone_masked():
     # i_was_made_for_lovin: the chorus holds envelope period 88 while the
     # WRITTEN tone line moves. Overriding every env-bass note with the env

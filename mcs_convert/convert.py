@@ -135,6 +135,7 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
         return grid[tick // _ROWS].cell(tick % _ROWS, ch)
 
     for ch, events in enumerate(chans):
+        run_orn = 0                                  # the channel's running Oxx
         for start, dur, midi, src, eff_wave in events:
             c = cell(start, ch)
             c.note = midi_to_note(midi)
@@ -149,10 +150,19 @@ def song_to_rct(song: Song, tempo_byte0: int = 0x80,
                 # (trills at the default 15) stand out far too loud
                 c.vol = max(1, min(16, round(src.velocity * 15 / 100) + 1))
             # one effect column: keep the most audible of the note's captured
-            # effects (ornament chords > vibrato > slides > portamento)
+            # effects (ornament chords > vibrato > slides > portamento).
+            # Oxx PERSISTS on an RCT channel, so a note WITHOUT an ornament
+            # must write an explicit O00 whenever one is running — otherwise
+            # the first arpeggiated note infects every plain note after it
+            # (i_was_made_for_lovin's hook: alternating orn/plain melody
+            # notes all inherited the chord arp = right beats, wrong notes)
             if c.fx == FX_NONE:
                 if eff.get("orn") in rct.ornaments:
                     c.fx, c.param = FX_ORNAMENT, eff["orn"]
+                    run_orn = eff["orn"]
+                elif run_orn:
+                    c.fx, c.param = FX_ORNAMENT, 0   # explicit ornament OFF
+                    run_orn = 0
                 elif "gate" in eff:
                     # PT3 on/off channel gate, frames at 50 Hz -> sub-ticks
                     on_f, off_f = (list(eff["gate"]) + [1, 1])[:2]
