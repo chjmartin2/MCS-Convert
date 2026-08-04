@@ -179,6 +179,27 @@ def test_ornament_fps_roundtrips_and_legacy_reads():
     assert s3.ornaments[2].steps == [0, 4, 7] and s3.ornaments[2].fps == 0.0
 
 
+def test_render_volume_follows_hardware_log_curve():
+    # sound-chip DACs are logarithmic: level 8 plays at ~0.17 of full, not
+    # the ~0.64 the old perceptual curve gave (which made quiet trills blast)
+    import numpy as np
+
+    def peak_at(vol):
+        s = R.RctSong(tempo_byte0=0x80, speed=4)
+        pat = R.RctPattern(rows=4)
+        pat.cell(0, 0).note = R.midi_to_note(60)
+        pat.cell(0, 0).inst = 1
+        pat.cell(0, 0).vol = vol + 1
+        s.patterns = {0: pat}
+        s.order = [0]
+        s.instruments = {1: R.RctInstrument()}
+        m, _ = render_flat(flatten(s), sr=8000)
+        return float(np.abs(m).max())
+
+    ratio = peak_at(8) / peak_at(15)
+    assert 0.12 < ratio < 0.22, f"level 8 / level 15 = {ratio:.2f}"
+
+
 def test_velocity_roundtrips_exactly():
     # velocity is the 0-100 scale everywhere (100 = full): a PT3 channel
     # volume must survive Song -> RctSong exactly, not land ~21% low (/127)

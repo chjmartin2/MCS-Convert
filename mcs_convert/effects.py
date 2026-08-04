@@ -53,6 +53,14 @@ _WAVE_GAIN = {"pulse12": 1.0, "pulse25": 1.0, "pulse50": 0.92, "pulse75": 1.0,
               "square": 0.92, "triangle": 0.6, "nestri": 0.6, "sine": 0.72,
               "saw": 0.7}
 
+#: the chip's REAL volume curve: sound-chip DACs are LOGARITHMIC (~3 dB per
+#: level on the AY-3-8910; measured amplitudes from AY_Emul/MAME). The old
+#: (v/15)^0.7 "perceptual lift" played level 8 at 0.64 amplitude where the
+#: hardware plays 0.17 -- 3.8x too loud -- which flattened every volume
+#: envelope and made full-volume lines barely louder than quiet ones.
+_LEVEL_AMP = (0.0, 0.0137, 0.0205, 0.0291, 0.0423, 0.0618, 0.0847, 0.1369,
+              0.1691, 0.2647, 0.3527, 0.4499, 0.5704, 0.6873, 0.8482, 1.0)
+
 
 @dataclass
 class FlatChannel:
@@ -354,13 +362,13 @@ def render_flat(flat: FlatSong, sr: int = 44100):
             if b <= a or ch.pitch[s] is None:
                 continue
             # perceptual balance: a full-volume TRIANGLE is a mellow bass and
-            # must sit UNDER a punchy pulse melody, not over it (a vol-15
-            # triangle drowning a vol-7 pulse was why the imported melody was
-            # "too quiet"). Weight by waveform, and lift low volumes gently
-            # (chiptune volume is heard closer to log than linear).
+            # must sit UNDER a punchy pulse melody, not over it. Weight by
+            # waveform; the LEVEL follows the chip's logarithmic DAC curve
+            # (_LEVEL_AMP), so envelopes decay and quiet lines sit back the
+            # way the hardware plays them.
             w = ch.wave[s] or "square"
             gain = _WAVE_GAIN.get(w, 0.9)
-            amp = 0.24 * gain * (ch.vol[s] / 15.0) ** 0.7
+            amp = 0.30 * gain * _LEVEL_AMP[max(0, min(15, ch.vol[s]))]
             noise_mix = bool(ch.noise[s]) if s < len(ch.noise) else False
             tone_on = bool(ch.wave[s])
             # noise brightness follows pitch, darkened/brightened by the
