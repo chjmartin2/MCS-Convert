@@ -83,6 +83,29 @@ def test_tandy_stream_attenuation_is_curve_aware():
         assert atts and atts[0] == want, (curve, atts[:3])
 
 
+def test_tandy_noise_in_tone_uses_the_sn_noise_generator():
+    # an AY-style shape frame that masks its tone must SILENCE the tone voice
+    # and drive the SN noise channel (attenuated), not drone a pitched blip
+    s = _song(curve="log")
+    sh = R.RctShape(fps=50.0)
+    sh.seqs["mix"] = R.RctShapeSeq(
+        values=[R.SHAPE_MIX_NOISE] * 4, loop=0)      # noise only, tone masked
+    sh.seqs["volume"] = R.RctShapeSeq(values=[15, 10, 5, 2], loop=-1)
+    s.shapes[1] = sh
+    s.instruments[1].shape = 1
+    stream, _ = tandy_stream(flatten(s))
+    pairs = [(stream[i], stream[i + 1]) for i in range(len(stream) - 1)]
+    assert any(p == D._SN76489 and (v & 0xF8) == 0xE0
+               for p, v in pairs), "no SN noise latch"
+    assert any(p == D._SN76489 and (v & 0xF0) == 0xF0 and v != 0xFF
+               for p, v in pairs), "noise never attenuated on"
+    # the tone channel must never sound: no channel-0 frequency latch at all
+    assert not any(p == D._SN76489 and (v & 0xF0) == 0x80
+                   for p, v in pairs), "masked tone still latched a frequency"
+    # and the noise viz slot lights up
+    assert any(p == (D._VIZ_PORT | 3) and v for p, v in pairs)
+
+
 def test_perf_chunks_emit_v3_and_parse():
     chunks = perf_chunks(_song("triangle"))
     p = R.parse_perf(chunks[R.PERF_4VOICE])

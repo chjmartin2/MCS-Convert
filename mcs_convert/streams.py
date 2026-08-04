@@ -319,17 +319,26 @@ def sbfm_stream(flat: FlatSong) -> Tuple[bytes, int]:
 
 def tandy_stream(flat: FlatSong, viz: bool = True) -> Tuple[bytes, int]:
     """(stream, total_subs) of [count][port,val]* records for the SN76489:
-    3 tone channels with 4-bit attenuation (real volume!) + the noise channel."""
+    3 tone channels with 4-bit attenuation (real volume!) + the noise channel.
+
+    AY NOISE-IN-TONE lands on the SN's own noise generator: a shape frame
+    that masks its tone SILENCES the tone voice (instead of droning the
+    written pitch as a percussion-shaped blip), and the noise-flagged
+    channel drives the SN noise at its attenuation and brightness. The one
+    generator is shared -- the drum channel owns it when sounding, else the
+    last noise-flagged tone channel (the AY's own C>B>A rule)."""
     rows = _voice_rows(flat)
     noise = flat.channels[3].kind == "noise"
     last_div = [-1] * 3
-    last_att = [-1] * 4
-    noise_on = False
+    last_att = [-1] * 4                              # [3] = the noise channel
+    n_on = False
+    n_bright = None
     out = bytearray()
-    for row in rows:
+    for s, row in enumerate(rows):
         writes: List[Tuple[int, int]] = []
+        want: Optional[Tuple[int, bool, bool]] = None   # (att, bright, retrig)
         for ch in range(3):
-            pitch, vol, onset, _w = row[ch]
+            pitch, vol, onset, wave = row[ch]
             if pitch is None:
                 if last_att[ch] != 15:
                     writes.append((D._SN76489, 0x80 | (ch << 5) | 0x10 | 0x0F))
@@ -337,6 +346,21 @@ def tandy_stream(flat: FlatSong, viz: bool = True) -> Tuple[bytes, int]:
                     if viz:
                         writes.append((D._VIZ_PORT | ch, 0))
                 last_div[ch] = -1
+                continue
+            # SN attenuation from the song's chip curve (2 dB per step): an
+            # AY level 8 really is ~15 dB down, an NES level 8 only ~5 dB
+            att = _sn_attenuation(vol, flat.volume_curve)
+            nz = (flat.channels[ch].noise[s]
+                  if s < len(flat.channels[ch].noise) else False)
+            if nz:
+                want = (att, pitch >= D._DRUM_BRIGHT_MIDI, onset)
+            if not wave:                             # tone masked this frame:
+                if last_att[ch] != 15:               # the noise generator (not
+                    writes.append((D._SN76489,       # a pitched blip) carries it
+                                   0x80 | (ch << 5) | 0x10 | 0x0F))
+                    last_att[ch] = 15
+                    if viz:
+                        writes.append((D._VIZ_PORT | ch, 0))
                 continue
             freq = midi_to_freq(pitch)
             n = D._sn_divider(freq)
@@ -346,24 +370,36 @@ def tandy_stream(flat: FlatSong, viz: bool = True) -> Tuple[bytes, int]:
                 last_div[ch] = n
                 if viz:
                     writes.append((D._VIZ_PORT | ch, D._viz_period(freq)))
-            # SN attenuation from the song's chip curve (2 dB per step): an
-            # AY level 8 really is ~15 dB down, an NES level 8 only ~5 dB
-            att = _sn_attenuation(vol, flat.volume_curve)
             if att != last_att[ch]:
                 writes.append((D._SN76489, 0x80 | (ch << 5) | 0x10 | (att & 0x0F)))
                 last_att[ch] = att
-        pitch, vol, onset, _w = row[3]
-        if noise:
-            if pitch is not None and (onset or not noise_on):
-                writes.extend(D._tandy_noise_on(pitch >= D._DRUM_BRIGHT_MIDI))
-                noise_on = True
+        # ---- the SN's ONE noise generator: drum channel first, then any
+        # noise-in-tone request from the melodic channels
+        pitch3, _vol3, onset3, _w3 = row[3]
+        drum = ((0, pitch3 >= D._DRUM_BRIGHT_MIDI, onset3)
+                if noise and pitch3 is not None else None)
+        eff = drum or want
+        if eff is not None:
+            att, bright, retrig = eff
+            if not n_on or bright != n_bright or retrig:
+                # re-latching the control byte retriggers the LFSR: a fresh
+                # attack per hit (same trick as _tandy_noise_on)
+                writes.append((D._SN76489,
+                               0xE0 | 0x04 | (0x00 if bright else 0x02)))
+                n_bright = bright
+                last_att[3] = -1                     # force the att write
                 if viz:
                     writes.append((D._VIZ_PORT | 3, D._NOISE_VIZ_P))
-            elif pitch is None and noise_on:
-                writes.extend(D._tandy_noise_off())
-                noise_on = False
-                if viz:
-                    writes.append((D._VIZ_PORT | 3, 0))
+            if att != last_att[3]:
+                writes.append((D._SN76489, 0xF0 | (att & 0x0F)))
+                last_att[3] = att
+            n_on = True
+        elif n_on:
+            writes.extend(D._tandy_noise_off())
+            last_att[3] = 15
+            n_on = False
+            if viz:
+                writes.append((D._VIZ_PORT | 3, 0))
         out.append(len(writes))
         for port, val in writes:
             out += bytes([port & 0xFF, val & 0xFF])
