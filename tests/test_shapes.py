@@ -194,6 +194,22 @@ def test_velocity_roundtrips_exactly():
         assert got == chan_vol, f"channel vol {chan_vol} became {got}"
 
 
+def test_ornament_base_not_double_applied():
+    # arkandoid's orn1 starts {+12,...}: the note must be stored at its
+    # WRITTEN pitch (the table plays at runtime) — baking the first value in
+    # played trills an octave (or two) too high
+    p = os.path.join(SAMPLES, "arkandoid.pt3")
+    if not os.path.exists(p):
+        import pytest
+        pytest.skip("no arkandoid sample")
+    from mcs_convert.pt3 import parse_pt3
+    song, _ = parse_pt3(open(p, "rb").read())
+    orn_notes = [n for t in song.tracks for n in t.notes
+                 if n.effects.get("orn") == 1]
+    assert orn_notes and max(n.midi_note for n in orn_notes) < 70, \
+        "ornament base offset is baked into the note again"
+
+
 def test_pt3_capture_on_real_modules():
     files = glob.glob(os.path.join(SAMPLES, "*.pt3"))
     if not files:

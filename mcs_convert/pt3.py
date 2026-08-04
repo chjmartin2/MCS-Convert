@@ -6,11 +6,14 @@ That makes it the best-quality source for MCS conversion: the notes are stored
 explicitly (no CPU emulation, no pitch detection), and the chip's constraints
 already match MCS's.
 
-This is a NOTE extractor, not a player: PT3 "samples" (per-frame volume/detune
-tables), envelopes, and effects shape timbre on real hardware but don't change
-which notes exist, so they are parsed past and dropped. Ornaments (per-frame
-semitone-offset tables — the AY arpeggio mechanism) are read but only their
-base offset is applied; a fast-cycling ornament chord collapses to its root.
+Fidelity capture (VT2 semantics, see memory/pt3-engine-semantics): PT3
+"samples" are SIMULATED per frame into SHAP shapes (volume envelopes with the
+amplitude-slide accumulator, tone/noise mix, tone deviations, noise-period
+sweeps); ornaments are captured WHOLE (50 Hz frame-clock tables — notes stay
+at their written pitch, the table plays at runtime); hardware envelopes become
+saw/tri env-bass (repeating shapes, pitch from the envelope period) or
+one-shot decays (note truncated to one envelope cycle); PT3's "vibrato" is
+captured as the on/off channel gate it really is.
 
 Format reference: Vince Weaver's "How to decode a Vortex Tracker II PT3 File"
 (deater.net) and the AY_emul source it derives from.
@@ -81,11 +84,14 @@ class _Channel:
         self.offs: List[int] = []                # rows where the channel went silent
         self.noise_cmds = 0          # $20-$3F noise sets seen (percussion signal)
 
-    def note_on(self, row: int, index: int, orn_base: int,
+    def note_on(self, row: int, index: int,
                 fx: Optional[dict] = None) -> None:
         # Capture the universal-tracker nuances alongside the note: ornament,
         # hardware envelope, channel volume, and any line effects (see model.py
-        # for the nomenclature).
+        # for the nomenclature). The note is stored at its WRITTEN pitch: the
+        # full ornament table plays at runtime, so baking the table's first
+        # value in here (the old collapse-to-root compromise) would apply it
+        # TWICE — arkandoid's {+12,...} trills screamed an octave high.
         eff = dict(fx or {})
         if self.ornament:
             eff["orn"] = self.ornament
@@ -93,7 +99,7 @@ class _Channel:
             eff["env"] = self.envelope
             if self.env_period:
                 eff["envper"] = self.env_period
-        self.notes.append((row, index + orn_base, self.sample, self.last_noise,
+        self.notes.append((row, index, self.sample, self.last_noise,
                            self.volume, eff))
 
     def note_off(self, row: int) -> None:
@@ -135,7 +141,7 @@ def _sample_noise(data: bytes, idx: int) -> Tuple[float, float]:
     return noise_on / audible, tone_on / audible
 
 
-def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
+def _decode_pattern(data: bytes, addr: int, ch: _Channel,
                     speed_changes: List[Tuple[int, int]]) -> int:
     """Walk one channel's nul-terminated stream for one pattern, starting at
     absolute row `ch.row`. Returns the number of rows the stream covered."""
@@ -228,7 +234,7 @@ def _decode_pattern(data: bytes, addr: int, ch: _Channel, orn_base,
             pos += n
         pending_fx = []
         if note_row is not None:
-            ch.note_on(note_row[0], note_row[1], orn_base(ch.ornament), fx_named)
+            ch.note_on(note_row[0], note_row[1], fx_named)
         ch.row += ch.skip
     return ch.row - start_row
 
@@ -445,18 +451,6 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
     delay = data[0x64]
     pat_table = _u16(data, 0x67)
 
-    # ornament base offsets (value at the table's start; the arpeggio root)
-    orn_bases = []
-    for i in range(16):
-        addr = _u16(data, 0xA9 + i * 2)
-        if 0 < addr < len(data) - 2 and data[addr + 1] > 0:   # loop, length, values
-            orn_bases.append(int.from_bytes(data[addr + 2:addr + 3], "big", signed=True))
-        else:
-            orn_bases.append(0)
-
-    def orn_base(n: int) -> int:
-        return orn_bases[n & 0x0F]
-
     # pattern order list at $C9, terminated by $FF, entries are pattern*3
     order = []
     pos = 0xC9
@@ -473,7 +467,7 @@ def parse_pt3(data: bytes, percussion: str = "pitched",
         covered = 0
         for ch, addr in zip(chans, addrs):
             ch.row = start
-            covered = max(covered, _decode_pattern(data, addr, ch, orn_base,
+            covered = max(covered, _decode_pattern(data, addr, ch,
                                                    speed_changes))
         for ch in chans:
             ch.row = start + covered              # keep channels in lockstep
